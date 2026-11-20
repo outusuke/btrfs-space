@@ -7,6 +7,7 @@ The file is loaded by path (not imported by name), so the same tests run on the
 pre-split file and on the built one.
 """
 import contextlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.environ.get("BTRFS_SPACE_FILE") or os.path.join(HERE, "..", "btrfs-space.py")
@@ -334,6 +335,31 @@ class Filesystem(unittest.TestCase):
         self.assertEqual(exits(M.restore, UUID, "s", "l", "f", "bogus"), "bad arguments")
         self.assertEqual(exits(M.restore, UUID, "s", "l", "", "copy"), "bad arguments")
         self.assertEqual(exits(M.restore, UUID, "s", "l", "../f", "copy"), "bad path")
+
+
+class DesktopEntry(unittest.TestCase):
+    def test_add_remove(self):
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": d}):
+            p = os.path.join(d, "applications", M.APP_ID + ".desktop")
+            self.assertEqual(M.desktop_entry_path(), p)
+            self.assertFalse(M.desktop_entry_installed())
+            M.add_desktop_entry()
+            self.assertTrue(M.desktop_entry_installed())
+            t = rd(p)
+            self.assertTrue(t.startswith("[Desktop Entry]\n"))
+            self.assertIn("Type=Application", t)
+            self.assertIn(os.path.realpath(TARGET).replace("\\", "\\\\"), t)
+            M.add_desktop_entry()      # again: still fine
+            M.remove_desktop_entry()
+            self.assertFalse(M.desktop_entry_installed())
+            M.remove_desktop_entry()   # nothing there: no error
+
+    def test_exec_quoting(self):
+        self.assertEqual(M._exec_arg("/a b/x.py"), '"/a b/x.py"')
+        self.assertEqual(M._exec_arg('/a"b'), '"/a\\\\"b"')
+        self.assertEqual(M._exec_arg("/100%"), '"/100%%"')
+        self.assertEqual(M._exec_arg("/a$b"), '"/a\\\\$b"')
 
 
 class SnapshotArgs(unittest.TestCase):

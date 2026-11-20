@@ -217,6 +217,56 @@ def install_helper():
             subprocess.run(["restorecon", "-F", INSTALLED], capture_output=True)
 
 
+# ---- applications-menu entry (per user, no root) ----------------------------
+def desktop_entry_path():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "applications", APP_ID + ".desktop")
+
+
+def _exec_arg(a):
+    """One Exec= argument: quoted, with the double escaping the desktop-entry spec asks for."""
+    q = re.sub(r'(["`$\\])', r"\\\1", a).replace("%", "%%")
+    return '"' + q.replace("\\", "\\\\") + '"'
+
+
+def desktop_entry_text():
+    return ("[Desktop Entry]\nType=Application\nName=Btrfs Space\n"
+            "Comment=See where the space on a Btrfs filesystem went\n"
+            f"Exec={_exec_arg(PY)} {_exec_arg(os.path.realpath(__file__))}\n"
+            "Icon=drive-harddisk\nTerminal=false\nStartupNotify=true\n"
+            "Categories=System;Filesystem;\n")
+
+
+def desktop_entry_installed():
+    return os.path.isfile(desktop_entry_path())
+
+
+def _refresh_desktop_db(d):
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", d], capture_output=True)
+
+
+def add_desktop_entry():
+    """Show the app in the user's applications menu. It runs the file it was started from."""
+    p = desktop_entry_path()
+    d = os.path.dirname(p)
+    os.makedirs(d, exist_ok=True)
+    with open(p + ".new", "w", encoding="utf-8") as f:
+        f.write(desktop_entry_text())
+    os.chmod(p + ".new", 0o644)
+    os.replace(p + ".new", p)
+    _refresh_desktop_db(d)
+
+
+def remove_desktop_entry():
+    p = desktop_entry_path()
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        return
+    _refresh_desktop_db(os.path.dirname(p))
+
+
 # ---------------------------------------------------------------- helper (root)
 def scan(uuid):
     """Runs as root via pkexec. Streams JSON lines. Read-only mount."""
@@ -1568,6 +1618,14 @@ def main():
                                              tooltip_text="Scan (F5)")
             btn.connect("clicked", lambda *_: self.refresh())
             header.pack_start(btn)
+            menu = Gio.Menu()
+            menu.append("Show in applications menu", "win.menu-entry")
+            header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                           tooltip_text="Menu"))
+            act = Gio.SimpleAction.new_stateful(
+                "menu-entry", None, GLib.Variant.new_boolean(desktop_entry_installed()))
+            act.connect("change-state", self.on_menu_entry)
+            self.add_action(act)
             view.add_top_bar(header)
             if hasattr(Adw, "Breakpoint"):  # narrow window: tabs move to a bottom bar
                 vbar = Adw.ViewSwitcherBar(stack=self.vs)
@@ -1633,6 +1691,17 @@ def main():
             self.drop.connect("notify::selected", self.reset_view)
             self.show_idle()
             self.update_bm()
+
+        def on_menu_entry(self, act, val):
+            want = val.get_boolean()
+            try:
+                add_desktop_entry() if want else remove_desktop_entry()
+            except OSError as e:
+                self.notify(Adw.Toast(title=esc(f"Could not change the menu entry: {e}")))
+                return
+            act.set_state(val)
+            self.notify(Adw.Toast(title="Added to the applications menu" if want
+                                  else "Removed from the applications menu"))
 
         def notify(self, toast):
             """Show a toast; failures stay longer so they can actually be read."""
