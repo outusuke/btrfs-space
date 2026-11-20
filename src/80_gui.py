@@ -1847,7 +1847,8 @@ def main():
             icon, tip = {"add": ("list-add-symbolic", "Added since snapshot"),
                          "mod": ("document-edit-symbolic", "Changed since snapshot"),
                          "del": ("user-trash-symbolic", "Deleted since snapshot")}[c["k"]]
-            r = Adw.ActionRow(title=esc(c["p"]), subtitle=tip)
+            r = Adw.ActionRow(title=esc(c["p"]),
+                              subtitle=tip + (f" · {size(c['s'])}" if "s" in c else ""))
             if hasattr(r, "set_title_selectable"):
                 r.set_title_selectable(True)
             r.add_prefix(Gtk.Image(icon_name=icon))

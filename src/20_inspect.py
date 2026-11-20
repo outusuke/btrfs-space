@@ -242,6 +242,15 @@ def tally_descend(t, d, kind="all"):
         d = subs[0][0]
 
 
+def change_size(snap_root, live_root, c):
+    """Size in bytes of the changed file: the live one, or the snapshot's if it was deleted.
+    None if it cannot be read (a race with a change, a dangling link, ...)."""
+    try:
+        return os.lstat(os.path.join(live_root if c["k"] != "del" else snap_root, c["p"])).st_size
+    except OSError:
+        return None
+
+
 def diff(uuid, snap, live, sub):
     sub = "" if sub == "." else sub.strip("/")
     check_rel(sub)
@@ -259,6 +268,9 @@ def diff(uuid, snap, live, sub):
             for line in p.stdout:
                 c = parse_change(line, sub)
                 if c:
+                    n = change_size(a, b, c)
+                    if n is not None:
+                        c["s"] = n
                     print(json.dumps(c), flush=True)
             rc = p.wait()
         finally:

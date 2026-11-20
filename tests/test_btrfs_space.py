@@ -473,6 +473,26 @@ class SnapshotFamily(unittest.TestCase):
         self.assertIsNone(M.family_frees([a, b]))
 
 
+class ChangeSize(unittest.TestCase):
+    def test_change_size_reads_live_or_snapshot(self):
+        with tempfile.TemporaryDirectory() as snap, tempfile.TemporaryDirectory() as live:
+            wr(os.path.join(snap, "old.txt"), "12345")
+            wr(os.path.join(snap, "both.txt"), "1")
+            wr(os.path.join(live, "both.txt"), "123")
+            wr(os.path.join(live, "new.txt"), "1234567")
+            size = lambda k, p: M.change_size(snap, live, {"k": k, "p": p})
+            self.assertEqual(size("del", "old.txt"), 5)   # only in the snapshot
+            self.assertEqual(size("mod", "both.txt"), 3)  # the live size
+            self.assertEqual(size("add", "new.txt"), 7)
+            self.assertIsNone(size("add", "gone.txt"))
+
+    def test_change_size_does_not_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as snap, tempfile.TemporaryDirectory() as live:
+            wr(os.path.join(live, "big"), "x" * 1000)
+            os.symlink("big", os.path.join(live, "link"))
+            self.assertEqual(M.change_size(snap, live, {"k": "mod", "p": "link"}), len("big"))
+
+
 class Source(unittest.TestCase):
     def test_py_is_not_user_interpreter_when_system_python_exists(self):
         if os.access("/usr/bin/python3", os.X_OK):
