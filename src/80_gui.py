@@ -1,0 +1,1949 @@
+# FRAGMENT of btrfs-space.py -- edit here, then run `python3 build.py`.
+# Layer 80. Lower layers never use names defined in higher layers (checked by build.py).
+
+
+# ------------------------------------------------------------------------- GUI
+def pkg_hint(pkg):
+    """Install command for this distro's package manager."""
+    for tool, cmd in (("apt", "sudo apt install"), ("dnf", "sudo dnf install"),
+                      ("zypper", "sudo zypper install"), ("pacman", "sudo pacman -S")):
+        if shutil.which(tool):
+            return f"{cmd} {pkg}"
+    return f"install the {pkg} package"
+
+
+def restrict_filesystems(fs, only):
+    """Guard rail for testing. fs: {uuid: [mount targets]}; only: "/mnt/a,/mnt/b" or empty.
+    Keeps just the filesystems mounted at one of those exact mount points."""
+    if not only:
+        return fs
+    wanted = {os.path.realpath(p.strip()) for p in only.split(",") if p.strip()}
+    return {u: t for u, t in fs.items() if wanted & {os.path.realpath(x) for x in t}}
+
+
+def list_filesystems():
+    out = json.loads(sh("findmnt", "-lJ", "-t", "btrfs", "-o", "TARGET,UUID"))
+    fs = {}
+    for f in out.get("filesystems", []):
+        if not f.get("uuid") or not f.get("target"):
+            continue
+        fs.setdefault(f["uuid"], []).append(f["target"])
+    fs = restrict_filesystems(fs, os.environ.get("BTRFS_SPACE_ONLY", ""))
+    return {u: ("/" if "/" in t else t[0]) for u, t in fs.items()}
+
+
+def live_file_path(live, rel, uuid, mounts):
+    """Where the live copy of rel (inside subvolume `live`) can be seen in the running system.
+    mounts: findmnt rows with target/uuid/fsroot. The deepest mounted ancestor of the
+    subvolume wins. None if that part of the filesystem is not mounted anywhere."""
+    want = "/" + live.strip("/")
+    best = None
+    for m in mounts:
+        root = (m.get("fsroot") or "").rstrip("/")
+        if (m.get("uuid") or "").lower() != uuid.lower() or not m.get("target"):
+            continue
+        if want == root or want.startswith(root + "/"):
+            if best is None or len(root) > len(best[0]):
+                best = (root, m["target"])
+    if not best:
+        return None
+    return os.path.normpath(os.path.join(best[1], want[len(best[0]):].lstrip("/"), rel))
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+
+    size = lambda n: GLib.format_size_full(n, GLib.FormatSizeFlags.IEC_UNITS)
+    esc = GLib.markup_escape_text
+    SUB_NOTE = ("“Frees” = data only this item holds. Anything shared with "
+                "other snapshots stays until they are gone too. Estimate.")
+
+    def ui(fn, *a):
+        """idle_add callback: run fn once on the GUI thread; never reschedule, never raise."""
+        try:
+            fn(*a)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        return False
+
+    def bg(work, then):
+        """Run work() off the GUI thread, then then(result) on it (result None on error)."""
+        def run():
+            try:
+                res = work()
+            except Exception:
+                res = None
+            GLib.idle_add(ui, then, res)
+        threading.Thread(target=run, daemon=True).start()
+
+    def label(text, css="dim-label"):
+        l = Gtk.Label(label=text, valign=Gtk.Align.CENTER)
+        l.add_css_class(css)
+        return l
+
+    def row(title, sub=None, value=None, css="dim-label"):
+        r = Adw.ActionRow(title=esc(title))
+        if sub:
+            r.set_subtitle(esc(sub))
+        if value:
+            r.add_suffix(label(value, css))
+        return r
+
+    def time_row(hh, mm):
+        """Hour : minute spinners. Nothing to mistype, so nothing to reject."""
+        r = Adw.ActionRow(title="Time of day", subtitle="24-hour clock, this computer's time")
+        pad = lambda sb: (sb.set_text(f"{sb.get_value_as_int():02d}"), True)[1]
+        spins = []
+        for hi in (23, 59):
+            sb = Gtk.SpinButton.new_with_range(0, hi, 1)
+            sb.set_wrap(True)
+            sb.set_numeric(True)
+            sb.set_width_chars(2)
+            sb.set_valign(Gtk.Align.CENTER)
+            sb.connect("output", pad)
+            spins.append(sb)
+        spins[0].set_value(hh)
+        spins[1].set_value(mm)
+        r.add_suffix(spins[0])
+        r.add_suffix(label(":", "heading"))
+        r.add_suffix(spins[1])
+        return r, spins[0], spins[1]
+
+    def sub_text(s):
+        kind = ("Snapshot of " + (s["snapshot_of"] or "a deleted subvolume")
+                if s["is_snap"] else "Subvolume")
+        if s.get("failed"):
+            return f"{kind} · could not measure"
+        if "exclusive" not in s:
+            return f"{kind} · measuring…"
+        return f"{kind} · {size(s['total'])} visible · {size(s['shared'])} shared"
+
+    class Hold(list):
+        """Holds the helper Popen; closed=True means cancel it as soon as it exists."""
+        closed = False
+
+    def stop_hold(h):
+        """Closing the helper's stdin makes it kill its btrfs/rsync children and exit."""
+        if h is None:
+            return
+        h.closed = True
+        if h:
+            try:
+                h[0].stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def usage_bar(value, mx):
+        mx = max(mx, 1)
+        b = Gtk.LevelBar(min_value=0, max_value=mx, value=min(max(value, 0), mx),
+                         width_request=140, valign=Gtk.Align.CENTER)
+        for n in ("low", "high", "full"):  # plain bar: no red/yellow "level" colours
+            try:
+                b.remove_offset_value(n)
+            except Exception:
+                pass
+        return b
+
+    class Session:
+        """One long-lived root helper (`--serve`): one password prompt, many requests."""
+
+        def __init__(self):
+            self.p, self.n, self.reqs, self.lock = None, 0, {}, threading.RLock()
+
+        def _start(self):
+            p = subprocess.Popen(root_cmd(["--serve"]), stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 errors="replace")
+            errs = []
+            et = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
+            et.start()
+            threading.Thread(target=self._read, args=(p, et, errs), daemon=True).start()
+            return p
+
+        def _read(self, p, et, errs):
+            for line in p.stdout:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                with self.lock:
+                    r = self.reqs.get(m.get("id"))
+                    if r and "done" in m:
+                        self.reqs.pop(m["id"], None)
+                if not r:
+                    continue
+                if "o" in m:
+                    if m["o"].lstrip().startswith("{"):  # helpers speak JSON lines
+                        GLib.idle_add(ui, r["line"], m["o"])
+                elif "done" in m:
+                    GLib.idle_add(ui, r["done"], m["done"], m.get("err") or "")
+            rc = p.wait()
+            et.join()
+            with self.lock:
+                if self.p is p:
+                    self.p = None
+                dead = [r for r in self.reqs.values() if r.get("p") is p]
+                self.reqs = {i: r for i, r in self.reqs.items() if r.get("p") is not p}
+            msg = ({126: "Password prompt cancelled.", 127: "Not authorised (wrong password?)."}
+                   .get(rc) or (errs[0].strip()[-300:] if errs else "") or "The root helper stopped.")
+            for r in dead:
+                GLib.idle_add(ui, r["done"], rc or 1, msg)
+
+        def send(self, m):
+            with self.lock:
+                p = self.p
+                if p is None:
+                    raise OSError("no session")
+                p.stdin.write(json.dumps(m) + "\n")
+                p.stdin.flush()
+
+        def request(self, args, r):
+            with self.lock:
+                for _ in range(2):  # the session may have just timed out: start a new one
+                    rid = None
+                    try:
+                        if self.p is None or self.p.poll() is not None:
+                            self.p = self._start()
+                        self.n += 1
+                        rid = self.n
+                        r["p"] = self.p
+                        self.reqs[rid] = r
+                        self.send({"id": rid, "args": args})
+                        return rid
+                    except OSError:
+                        self.reqs.pop(rid, None)
+                        self.p = None
+            GLib.idle_add(ui, r["done"], 1, "Could not start the root helper.")
+            return None
+
+    class Chan:
+        """Looks like a Popen to the callers: .stdin.write/flush/close reach the helper."""
+        def __init__(self, rid):
+            self.stdin, self.rid = self, rid
+
+        def write(self, t):
+            session.send({"id": self.rid, "stdin": t})
+
+        def flush(self):
+            pass
+
+        def close(self):
+            session.send({"id": self.rid, "close": True})
+
+    session = Session()
+
+    def run_root(args, on_line, on_done, hold=None):
+        """Run a helper command in the root session; stream stdout lines to the GUI thread."""
+        def done(rc, err):
+            if rc == 126:
+                err = "Password prompt cancelled."
+            elif rc == 127:
+                err = "Not authorised (wrong password?)."
+            on_done(rc, err)
+        rid = session.request(args, {"line": on_line, "done": done})
+        if hold is not None and rid is not None:
+            hold.append(Chan(rid))
+            if getattr(hold, "closed", False):
+                try:
+                    hold[0].close()
+                except OSError:
+                    pass
+
+    class Win(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, default_width=900,
+                             title="Btrfs Space" + (" (restricted)" if os.environ.get(
+                                 "BTRFS_SPACE_ONLY") else ""),
+                             default_height=760)
+            self.gen, self.wp, self.used, self.watch_uuid = 0, None, 0, None
+            self.set_size_request(360, 400)  # required by the narrow-window breakpoint
+            self.busy = None
+            self.view_dirs = []
+            self.info_updaters = {}  # open snapshot pages: redraw their size rows
+            view = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            self.drop = Gtk.DropDown()
+            header.pack_start(self.drop)
+            self.vs = Adw.ViewStack()
+            self.switcher = Adw.ViewSwitcher(policy=Adw.ViewSwitcherPolicy.NARROW, stack=self.vs)
+            header.set_title_widget(self.switcher)
+            self.btn_scan = btn = Gtk.Button(icon_name="view-refresh-symbolic",
+                                             tooltip_text="Scan (F5)")
+            btn.connect("clicked", lambda *_: self.refresh())
+            header.pack_start(btn)
+            view.add_top_bar(header)
+            if hasattr(Adw, "Breakpoint"):  # narrow window: tabs move to a bottom bar
+                vbar = Adw.ViewSwitcherBar(stack=self.vs)
+                view.add_bottom_bar(vbar)
+                bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 960sp"))
+                bp.add_setter(vbar, "reveal", True)
+                bp.add_setter(self.switcher, "visible", False)
+                self.add_breakpoint(bp)
+            self.stack = Gtk.Stack()
+            load = Adw.StatusPage(title="Reading filesystem…", description=
+                                  "A password prompt may be open behind this window. "
+                                  "Measuring sizes can take a minute on a big disk.")
+            spin = Adw.Spinner() if hasattr(Adw, "Spinner") else Gtk.Spinner(spinning=True)
+            cancel = Gtk.Button(label="Cancel", halign=Gtk.Align.CENTER)
+            cancel.add_css_class("pill")
+            cancel.connect("clicked", lambda *_: self.cancel_scan())
+            lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
+                           halign=Gtk.Align.CENTER)
+            lbox.append(spin)
+            lbox.append(cancel)
+            load.set_child(lbox)
+            self.scroll = Gtk.ScrolledWindow()
+            self.error = Adw.StatusPage(icon_name="dialog-warning-symbolic")
+            self.retry = Gtk.Button(label="Try again", halign=Gtk.Align.CENTER)
+            self.retry.add_css_class("pill")
+            self.retry.connect("clicked", lambda *_: self.refresh())
+            self.error.set_child(self.retry)
+            for name, w in (("idle", self.placeholder()), ("load", load), ("ok", self.scroll),
+                            ("err", self.error)):
+                self.stack.add_named(w, name)
+            self.vs.add_titled_with_icon(self.stack, "space", "Space", "drive-harddisk-symbolic")
+            self.snap_scroll = Gtk.ScrolledWindow()
+            self.snap_scroll.set_child(self.placeholder())
+            self.nav = Adw.NavigationView()
+            self.nav.add(Adw.NavigationPage(child=self.snap_scroll, title="Snapshots"))
+            self.vs.add_titled_with_icon(self.nav, "snaps", "Snapshots",
+                                         "document-open-recent-symbolic")
+            self.vs.add_titled_with_icon(self.build_health(), "health", "Health",
+                                         "security-high-symbolic")
+            self.maint_scroll = Gtk.ScrolledWindow(child=self.placeholder())
+            self.vs.add_titled_with_icon(self.maint_scroll, "maint", "Maintenance",
+                                         "emblem-system-symbolic")
+            self.vs.connect("notify::visible-child-name", self.tab_changed)
+            self.connect("close-request", self.on_close)
+            self.toasts = Adw.ToastOverlay(child=self.vs)
+            view.set_content(self.toasts)
+            self.set_content(view)
+            sc = Gtk.ShortcutController()
+            sc.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("F5|<Control>r"),
+                Gtk.CallbackAction.new(lambda *_: self.refresh() or True)))
+            self.add_controller(sc)
+            try:
+                self.fs = list_filesystems()
+            except Exception as e:
+                return self.fail(f"Could not list btrfs filesystems: {e}")
+            if not self.fs:
+                return self.fail("No mounted btrfs filesystems found.")
+            self.uuids = list(self.fs)
+            self.drop.set_model(Gtk.StringList.new(
+                [f"{self.fs[u]}  ({u[:8]})" for u in self.uuids]))
+            self.cur = self.uuids[0]
+            self.drop.connect("notify::selected", self.reset_view)
+            self.show_idle()
+            self.update_bm()
+
+        def notify(self, toast):
+            """Show a toast; failures stay longer so they can actually be read."""
+            if re.search(r"fail|could not|not authori|error|stopped", toast.get_title() or "", re.I):
+                toast.set_timeout(10)
+            self.toasts.add_toast(toast)
+
+        def on_close(self, *_):
+            if getattr(self, "bk_hold", None) is not None and not getattr(self, "_quit_ok", False):
+                self.ask("Quit and stop the backup?",
+                         "A backup is still running. Closing the app stops it.",
+                         "Quit", self.force_quit)
+                return True
+            self.stop_watch()
+            for d in self.view_dirs:  # temporary copies made by "Open snapshot version"
+                shutil.rmtree(d, ignore_errors=True)
+            return False
+
+        def force_quit(self):
+            self._quit_ok = True
+            self.close()
+
+        def cancel_scan(self):
+            if getattr(self, "got", False):  # partial results: start clean
+                self.reset_view()
+                return
+            self.gen += 1
+            stop_hold(getattr(self, "scan_hold", None))
+            self.busy = None
+            self.btn_scan.set_sensitive(True)
+            if getattr(self, "page", None):
+                self.stack.set_visible_child_name("ok")
+            else:
+                self.show_idle()
+
+        def set_btns(self, btns, on):
+            for b in btns:
+                b.set_sensitive(on)
+
+        def fullness_row(self, used, tot):
+            pct = round(100 * used / tot) if tot else 0
+            r = Adw.ActionRow(title="Disk usage", subtitle=esc(f"{size(used)} of {size(tot)} used"))
+            r.add_suffix(label(f"{pct} %", "error" if pct >= 90 else "warning" if pct >= 75
+                               else "success"))
+            r.add_suffix(usage_bar(used, tot))
+            return r
+
+        def quick_page(self):
+            """Shown before any scan: what the kernel reports for free, no password."""
+            page = Adw.PreferencesPage()
+            g = Adw.PreferencesGroup(title="At a glance",
+                                     description="Quick look, no password needed.")
+            try:
+                v = os.statvfs(self.fs[self.cur])
+                tot, free = v.f_blocks * v.f_frsize, v.f_bavail * v.f_frsize
+                g.add(self.fullness_row(tot - v.f_bfree * v.f_frsize, tot))
+                g.add(row("Available", "Estimated by the filesystem", size(free), "success"))
+            except OSError:
+                g.add(row("Could not read usage"))
+            page.add(g)
+            g = Adw.PreferencesGroup(description="The detailed scan lists every subvolume and "
+                "snapshot and what deleting each would free. It asks for your password once; "
+                "later actions reuse it for about 10 minutes.")
+            b = Gtk.Button(label="Scan subvolumes and snapshots", halign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.add_css_class("pill")
+            b.connect("clicked", lambda *_: self.refresh())
+            g.add(b)
+            page.add(g)
+            return page
+
+        def show_idle(self):
+            old = self.stack.get_child_by_name("idle")
+            if old:
+                self.stack.remove(old)
+            self.stack.add_named(Gtk.ScrolledWindow(child=self.quick_page()), "idle")
+            self.stack.set_visible_child_name("idle")
+
+        def placeholder(self):
+            b = Gtk.Button(label="Scan filesystem", halign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.add_css_class("pill")
+            b.connect("clicked", lambda *_: self.refresh())
+            return Adw.StatusPage(
+                icon_name="drive-harddisk-symbolic", title="Not scanned yet", child=b,
+                description="Nothing is read until you press Scan. It asks for your password, "
+                            "then measures each subvolume (a big disk can take a minute or two).")
+
+        def reset_view(self, *_):
+            """Another filesystem was chosen: drop old results, run nothing."""
+            self.gen += 1
+            stop_hold(getattr(self, "scan_hold", None))
+            self.busy, self.got = None, False
+            self.btn_scan.set_sensitive(True)
+            self.cur = self.uuids[self.drop.get_selected()]
+            self.stop_watch()
+            for r in self.dev_rows.values():  # counters belong to the previous filesystem
+                self.dev_group.remove(r)
+            self.dev_rows.clear()
+            self.dev_group.set_visible(False)
+            self.set_connected(False)
+            for b in (self.btn_start, self.btn_cancel):
+                b.set_visible(False)
+            self.sc_row.set_title("Not monitoring")
+            self.sc_row.set_subtitle("Press Start monitoring to read scrub status. It may ask for your password.")
+            self.page = self.maint_page = None
+            self.snap_scroll.set_child(self.placeholder())
+            self.maint_scroll.set_child(self.placeholder())
+            while self.nav.pop():
+                pass
+            self.show_idle()
+
+        def set_connected(self, on):
+            for b in (getattr(self, "btn_connect", None), getattr(self, "un_conn", None)):
+                if b:
+                    b.set_visible(not on)
+
+        def fail(self, msg, title="Something went wrong"):
+            self.error.set_title(title)
+            self.error.set_description(msg)
+            self.retry.set_visible(bool(getattr(self, "uuids", None)))
+            self.stack.set_visible_child_name("err")
+
+        def refresh(self):
+            if not getattr(self, "uuids", None):
+                return
+            uuid = self.uuids[self.drop.get_selected()]
+            if self.busy == uuid:  # a scan (or its password prompt) is already running
+                return
+            stop_hold(getattr(self, "scan_hold", None))
+            self.scan_hold = Hold()
+            self.busy = uuid
+            self.gen += 1
+            gen = self.gen
+            if getattr(self, "page", None):  # keep showing the old results while rescanning
+                self.notify(Adw.Toast(title="Scanning…", timeout=2))
+            else:
+                self.stack.set_visible_child_name("load")
+            self.btn_scan.set_sensitive(False)
+
+            self.cur, self.got = uuid, False
+            if self.wp and self.watch_uuid != uuid:
+                self.stop_watch()
+
+            def done(rc, err):
+                if gen != self.gen:
+                    return
+                self.busy = None
+                self.btn_scan.set_sensitive(True)
+                if rc and not self.got:
+                    pk = {126: ("Password prompt cancelled",
+                                "Nothing was read. Press Try again when you're ready."),
+                          127: ("Password not accepted",
+                                "Wrong password, or this account can't administer the system.")}
+                    if rc in pk:
+                        self.fail(pk[rc][1], pk[rc][0])
+                    else:
+                        self.fail((err.strip() or "Scan failed.")[-400:])
+                else:
+                    if rc:
+                        self.notify(Adw.Toast(title="Scan stopped early: some sizes are "
+                                                    "missing. Press Scan to try again."))
+                    self.on_event(gen, {"type": "done"})
+            run_root(["--scan", uuid], lambda l: self.on_event(gen, json.loads(l)), done,
+                     hold=self.scan_hold)
+
+        # -- event handling ---------------------------------------------------
+        def on_event(self, gen, ev):
+            if gen != self.gen:
+                return
+            t = ev["type"]
+            if t == "overview":
+                self.got, self.used = True, ev["used"]
+                self.build(ev)
+            elif t == "quota":
+                self.offer_quota(ev["on"])
+            elif t == "size":
+                if ev["id"] not in self.subs or ev["id"] not in self.rows:
+                    return
+                s = self.subs[ev["id"]]
+                if ev.get("cached"):  # last scan's number, shown until the real one arrives
+                    s.update(total=ev["total"], exclusive=ev["exclusive"], shared=ev["shared"],
+                             stale=True)
+                    stale = f"frees {size(s['exclusive'])} · last scan"
+                    r, lbl = self.rows[ev["id"]]
+                    lbl.set_label(stale)
+                    sr = getattr(self, "snap_rows", {}).get(ev["id"])
+                    if sr:
+                        sr[0].set_subtitle(esc(f"of {sr[1]} · {stale}"))
+                    mr = getattr(self, "mng_rows", {}).get(ev["id"])
+                    if mr:
+                        mr.set_subtitle(esc(stale))
+                    for fn in list(self.info_updaters.values()):
+                        fn()
+                    return
+                if ev.get("failed"):  # keep "exclusive" unset so nothing treats it as 0 B
+                    s["failed"] = True
+                else:
+                    s.update(total=ev["total"], exclusive=ev["exclusive"], shared=ev["shared"])
+                    s.pop("stale", None)
+                self.n_done += 1
+                self.sub_group.set_description(
+                    f"Measured {self.n_done} of {len(self.subs)}. " + SUB_NOTE)
+                r, lbl = self.rows[ev["id"]]
+                r.set_subtitle(esc(sub_text(s)))
+                frees = "size unknown" if s.get("failed") else f"frees {size(s['exclusive'])}"
+                lbl.set_label(frees)
+                lbl.remove_css_class("dim-label")
+                lbl.add_css_class("heading")
+                sr = getattr(self, "snap_rows", {}).get(ev["id"])
+                if sr:
+                    sr[0].set_subtitle(esc(f"of {sr[1]} · {frees}"))
+                mr = getattr(self, "mng_rows", {}).get(ev["id"])
+                if mr:
+                    mr.set_subtitle(esc(frees))
+                for fn in list(self.info_updaters.values()):
+                    fn()
+            elif t == "done" and getattr(self, "page", None):
+                for fn in list(self.info_updaters.values()):
+                    fn()
+                self.page.remove(self.sub_group)  # rebuild sorted, with bars
+                self.sub_group = self.make_sub_group(final=True)
+                self.page.add(self.sub_group)
+                if getattr(self, "snap_page", None):  # re-sort by what each one frees
+                    self.snap_page.remove(self.snap_group)
+                    self.snap_group = self.make_snap_group(final=True)
+                    self.snap_page.add(self.snap_group)
+                self.show_wins()
+
+        def offer_quota(self, on):
+            """Sizes are slow without quotas (every file is walked): offer to turn them on."""
+            g = getattr(self, "ov_group", None)
+            old = getattr(self, "quota_row", None)
+            if old is not None:
+                try:
+                    old.get_parent().remove(old)
+                except (AttributeError, TypeError):
+                    pass
+                self.quota_row = None
+            if on or g is None:
+                return
+            r = self.quota_row = Adw.ActionRow(
+                title="Make size measuring fast",
+                subtitle="Measuring walks every file of every snapshot, which can take very long. "
+                         "Turning on Btrfs quotas lets it read the sizes directly. Costs a "
+                         "one-time rescan and a little extra work when snapshots are deleted.")
+            r.add_prefix(Gtk.Image(icon_name="speedometer-symbolic"))
+            b = Gtk.Button(label="Turn on", valign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.connect("clicked", lambda *_: self.ask(
+                "Turn on Btrfs quotas?",
+                "This enables qgroup accounting on this filesystem and waits for the first "
+                "rescan, which can take a few minutes. Your data is not touched. To undo it "
+                "later run: sudo btrfs quota disable <mountpoint>", "Turn on", self.enable_quota))
+            r.add_suffix(b)
+            g.add(r)
+
+        def enable_quota(self):
+            self.notify(Adw.Toast(title="Turning on quotas… this can take a few minutes",
+                                  timeout=5))
+
+            def done(rc, err):
+                if rc:
+                    self.notify(Adw.Toast(title=esc("Could not turn on quotas: "
+                                                    + err.strip()[-200:])))
+                    return
+                self.notify(Adw.Toast(title="Quotas are on. Scanning again…"))
+                self.refresh()
+            run_root(["--quota-enable", self.cur], lambda l: None, done)
+
+        def build(self, d):
+            page = self.page = Adw.PreferencesPage()
+            g = Adw.PreferencesGroup(title="Overview",
+                description="Btrfs hands out space in big chunks first, then fills them.")
+            tot = d["size"]
+            g.add(self.fullness_row(d["used"], tot))
+
+            def brow(title, sub, val, css="dim-label"):
+                r = row(title, sub, size(val), css)
+                r.add_suffix(usage_bar(val, tot))
+                return r
+            g.add(brow("Free (estimated)", "What you can still write, roughly", d["free"], "success"))
+            self.unalloc = d.get("unalloc")
+            if self.unalloc is not None:
+                g.add(brow("Unallocated", "Not yet handed out as chunks. Btrfs needs some "
+                           "to grow; aim for 2 GiB or more.", self.unalloc,
+                           "error" if self.unalloc < 2 * 1024 ** 3 else "success"))
+            waste = self.waste = sum(c["size"] - c["used"] for c in d["chunks"])
+            g.add(brow("Allocated but empty", "Reserved chunks with room left. Looks used to "
+                       "df; a balance can give it back.", waste))
+            tips = []
+            if self.unalloc is not None and self.unalloc < 2 * 1024 ** 3:
+                tips.append("Less than 2 GiB is unallocated, so writes can fail even though "
+                            "space looks free. A balance (Maintenance) fixes this.")
+            if tot and d["used"] / tot >= 0.9:
+                tips.append("The disk is over 90% full. Deleting old snapshots (Snapshots tab) "
+                            "is the quickest way to free space.")
+            if waste > max(2 * 1024 ** 3, d["used"] // 10):
+                tips.append("A lot of space is reserved but empty. A light balance "
+                            "(Maintenance) can return it.")
+            for t in tips:
+                r = row("Suggestion", t)
+                r.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
+                g.add(r)
+            page.add(g)
+            self.ov_group, self.n_done = g, 0
+
+            g = Adw.PreferencesGroup(title="Chunks")
+            for c in d["chunks"]:
+                g.add(row(f"{c['kind']} ({c['profile']})",
+                          f"{size(c['used'])} used of {size(c['size'])} allocated"))
+            page.add(g)
+
+            old = getattr(self, "subs", {})  # a rescan: show the last sizes until new ones arrive
+            for s in d["subvols"]:
+                o = old.get(s["id"])
+                if o and o["path"] == s["path"] and "exclusive" in o:
+                    s.update(total=o["total"], exclusive=o["exclusive"], shared=o["shared"])
+            self.subs = {s["id"]: s for s in d["subvols"]}
+            self.sub_group = self.make_sub_group(final=False)
+            page.add(self.sub_group)
+            self.scroll.set_child(page)
+            self.snap_page = Adw.PreferencesPage()
+            self.snap_group = self.make_snap_group(final=False)  # added last, by build_maint
+            self.snap_scroll.set_child(self.snap_page)
+            self.build_maint()
+            self.stack.set_visible_child_name("ok")
+
+        def make_snap_group(self, final):
+            """Every snapshot, including ones whose source subvolume is gone."""
+            self.snap_rows = {}
+            g = Adw.PreferencesGroup(title="Snapshots",
+                description="Biggest first once measured. Open one to see what changed since "
+                            "it was taken, or use the bin button to delete it.")
+            snaps = [x for x in self.subs.values() if x["is_snap"]]
+            snaps.sort(key=(lambda x: -x.get("exclusive", 0)) if final else (lambda x: x["path"]))
+            for x in snaps:
+                src = x["snapshot_of"] or "a deleted subvolume"
+                fr = (" · size unknown" if x.get("failed") else
+                      f" · frees {size(x['exclusive'])}" if "exclusive" in x else "")
+                r = Adw.ActionRow(title=esc(x["path"]), subtitle=esc(f"of {src}{fr}"),
+                                  activatable=True)
+                self.snap_rows[x["id"]] = (r, src)
+                b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                               tooltip_text="Delete snapshot")
+                b.add_css_class("flat")
+                b.connect("clicked", lambda *_, x=x: self.ask_delete(x))
+                r.add_suffix(b)
+                r.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                r.connect("activated", lambda _r, x=x: self.open_diff(x["path"], x["snapshot_of"]))
+                g.add(r)
+            if not snaps:
+                g.add(row("No snapshots found"))
+            return g
+
+        def show_wins(self):
+            """After measuring: point at the quickest way to free space."""
+            snaps = [x for x in self.subs.values() if x["is_snap"] and x.get("exclusive")]
+            tot = sum(x["exclusive"] for x in snaps)
+            if not snaps or tot < 256 * 1024 ** 2 or not getattr(self, "ov_group", None):
+                return
+            top = max(snaps, key=lambda x: x["exclusive"])
+            r = Adw.ActionRow(title="Snapshots are the quickest way to free space",
+                              activatable=True, subtitle=esc(
+                f"Largest: {top['path']} frees {size(top['exclusive'])}. Deleting every "
+                f"snapshot frees at least {size(tot)}."))
+            r.add_prefix(Gtk.Image(icon_name="user-trash-symbolic"))
+            r.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            r.connect("activated", lambda *_: self.vs.set_visible_child_name("snaps"))
+            self.ov_group.add(r)
+
+        def make_sub_group(self, final):
+            g = Adw.PreferencesGroup(title="Subvolumes and snapshots", description=SUB_NOTE)
+            subs = list(self.subs.values())
+            peak = 1
+            if final:
+                subs.sort(key=lambda s: s.get("exclusive", 0), reverse=True)
+                peak = max([s.get("exclusive", 0) for s in subs] + [1])
+            self.rows = {}
+            for s in subs:
+                r = Adw.ActionRow(title=esc(s["path"]), subtitle=esc(sub_text(s)))
+                done = "exclusive" in s or s.get("failed")
+                lbl = label("size unknown" if s.get("failed") else
+                            f"frees {size(s['exclusive'])}" if done else "measuring…",
+                            "heading" if done else "dim-label")
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                              valign=Gtk.Align.CENTER)
+                box.append(lbl)
+                if final:
+                    box.append(Gtk.LevelBar(min_value=0, max_value=peak,
+                                            value=s.get("exclusive", 0), width_request=110))
+                r.add_suffix(box)
+                g.add(r)
+                self.rows[s["id"]] = (r, lbl)
+            if not subs:
+                g.add(row("No subvolumes found"))
+            return g
+
+        # -- maintenance: snapshot create / delete -----------------------------
+        def build_maint(self):
+            import datetime
+            page = self.maint_page = Adw.PreferencesPage()
+            sp = self.snap_page  # Snapshots tab: create, schedule, then the list
+            paths = sorted(x["path"] for x in self.subs.values())
+            g = Adw.PreferencesGroup(title="Create snapshot",
+                description="Instant, and uses no extra space until files change.")
+            src = Adw.ComboRow(title="Source subvolume", model=Gtk.StringList.new(paths))
+            ro = Adw.SwitchRow(title="Read-only", active=True,
+                subtitle="Recommended. It cannot be changed by accident, and it can be used "
+                         "for backups later.")
+            dest = Adw.EntryRow(title="Folder and name")
+            where = Adw.ExpanderRow(title="Name and location")  # subtitle shows the path
+            btn = Gtk.Button(label="Create", valign=Gtk.Align.CENTER)
+            btn.add_css_class("suggested-action")
+            where.add_suffix(btn)  # one click creates it with the suggested name
+            where.add_row(row("Where it is saved",
+                              "Relative to the top of the disk, not inside your usual folders. "
+                              "Missing folders are created. Example: snapshots/home-before-upgrade"))
+            where.add_row(dest)
+            dest.connect("changed", lambda *_: where.set_subtitle(esc(dest.get_text())))
+            parent = next((p for p in paths if p.split("/")[-1] in
+                           (".snapshots", "@snapshots", "snapshots")), "snapshots")
+
+            def suggest(*_):
+                if paths:
+                    now = datetime.datetime.now()
+                    dest.set_text(f"{parent}/{paths[src.get_selected()].replace('/', '-')}"
+                                  f"-{now:%Y-%m-%d_%H-%M}")
+            src.connect("notify::selected", suggest)
+            suggest()
+
+            def create(*_):
+                d = dest.get_text().strip().strip("/")
+                if not paths or not btn.get_sensitive():
+                    return
+                if not d:
+                    where.set_expanded(True)
+                    self.notify(Adw.Toast(title="Enter a name for the snapshot."))
+                    return
+                if d in paths:
+                    self.notify(Adw.Toast(title="A subvolume with that name already exists."))
+                    return
+                btn.set_sensitive(False)
+
+                def done(rc, err):
+                    btn.set_sensitive(True)
+                    self.notify(Adw.Toast(title=esc(
+                        f"Created {d}" if not rc
+                        else "Could not create snapshot: " + err.strip()[-200:])))
+                    if not rc:
+                        self.refresh()
+                run_root(["--snap-create", self.cur, paths[src.get_selected()], d,
+                          "ro" if ro.get_active() else "rw"], lambda l: None, done)
+            btn.connect("clicked", create)
+            dest.connect("entry-activated", create)
+            for w in (src, ro, where):
+                g.add(w)
+            sp.add(g)
+            self.build_sched(sp)
+            sp.add(self.snap_group)  # last, because it can be long
+            g = Adw.PreferencesGroup(title="Reclaim space (balance)",
+                description="Btrfs reserves disk in big chunks. With almost nothing "
+                            "unallocated it can fail to write even when space looks free. "
+                            "A light balance repacks mostly-empty chunks and gives them back. "
+                            f"Up to about {size(self.waste)} is reserved but empty right now.")
+            self.un_row = Adw.ActionRow(title="Unallocated space",
+                                        subtitle="Aim for 2 GiB or more")
+            self.un_lbl = label("–")
+            self.set_unalloc(getattr(self, "unalloc", None))
+            self.un_row.add_suffix(self.un_lbl)
+            self.un_conn = Gtk.Button(label="Start monitoring", valign=Gtk.Align.CENTER)
+            self.un_conn.add_css_class("suggested-action")
+            self.un_conn.connect("clicked", self.start_watch)
+            self.un_row.add_suffix(self.un_conn)
+            self.bal_level = Adw.ComboRow(title="Repack chunks that are", model=Gtk.StringList.new(
+                ["empty (safest, try first)", "under 10% full", "under 30% full",
+                 "under 50% full (more disk work)"]))
+            self.bal_level.set_selected(1)
+            self.bal_row = Adw.ActionRow(title="Balance: idle", subtitle="Not running.")
+            self.bal_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=140,
+                                           visible=False)
+            self.bal_start = Gtk.Button(label="Start", valign=Gtk.Align.CENTER)
+            self.bal_start.add_css_class("suggested-action")
+            self.bal_cancel = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, visible=False)
+            self.set_connected(bool(self.wp))
+
+            def start_bal(*_):
+                if not self.wp:
+                    self.notify(Adw.Toast(title="Press “Start monitoring” first (it may ask for your password)."))
+                    return
+                self.send(f"balance {[0, 10, 30, 50][self.bal_level.get_selected()]}")
+            self.bal_start.connect("clicked", start_bal)
+            self.bal_cancel.connect("clicked", lambda *_: self.send("balance-cancel"))
+            for w in (self.bal_bar, self.bal_cancel, self.bal_start):
+                self.bal_row.add_suffix(w)
+            for w in (self.un_row, self.bal_level, self.bal_row):
+                g.add(w)
+            page.add(g)
+            self.build_bm(page)
+            self.build_backup(page)
+            self.maint_scroll.set_child(page)
+
+        # -- scheduled snapshots ---------------------------------------------
+        def ask(self, heading, body, label=None, cb=None):
+            new = hasattr(Adw, "AlertDialog")
+            d = (Adw.AlertDialog if new else Adw.MessageDialog)(heading=heading, body=body)
+            if not new:
+                d.set_transient_for(self)
+            d.add_response("cancel", "Cancel" if label else "Close")
+            if label:
+                d.add_response("ok", label)
+                d.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+                d.connect("response", lambda _d, r: r == "ok" and cb())
+            d.set_close_response("cancel")
+            d.present(self) if new else d.present()
+
+        def sched_status(self, unit=SCHED_UNIT):
+            def show(unit, *p):
+                r = subprocess.run(["systemctl", "show", unit] + [x for n in p for x in ("-p", n)],
+                                   capture_output=True, text=True)
+                return dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+            return (show(f"{unit}.timer", "ActiveState", "NextElapseUSecRealtime"),
+                    show(f"{unit}.service", "Result", "ExecMainExitTimestamp"))
+
+        def update_sched(self):
+            if not hasattr(self, "sc_next"):
+                return
+            want_bk = hasattr(self, "bk_next")
+            bg(lambda: (self.sched_status(), self.sched_status(BK_UNIT) if want_bk else None),
+               self._show_sched)
+
+        def _show_sched(self, res):
+            if res is None or not hasattr(self, "sc_next"):
+                return
+            (t, s), bkres = res
+            nxt = t.get("NextElapseUSecRealtime", "").strip()
+            if getattr(self, "sc_other", None):  # that timer is for another disk
+                nxt = ""
+            self.sc_next.set_subtitle(esc(nxt if t.get("ActiveState") == "active" and nxt
+                                          else "Not scheduled"))
+            if hasattr(self, "sc_exp") and not getattr(self, "sc_other", None):
+                on = t.get("ActiveState") == "active" and nxt
+                self.sc_exp.set_subtitle(esc(f"On · next run {nxt}" if on else "Off"))
+            ts = s.get("ExecMainExitTimestamp", "").strip()
+            self.sc_last.set_subtitle(esc(
+                "Not run yet" if not ts else f"{ts} · " + (
+                    "ok" if s.get("Result") == "success"
+                    else f"failed or skipped. See: journalctl -u {SCHED_UNIT}")))
+            if bkres and hasattr(self, "bk_next"):
+                bt, bs = bkres
+                bn = bt.get("NextElapseUSecRealtime", "").strip()
+                self.bk_next.set_subtitle(esc(bn if bt.get("ActiveState") == "active" and bn
+                                              else "Not scheduled"))
+                bts = bs.get("ExecMainExitTimestamp", "").strip()
+                self.bk_last.set_subtitle(esc("Not run yet" if not bts else f"{bts} · " + (
+                    "ok" if bs.get("Result") == "success"
+                    else f"failed. See: journalctl -u {BK_UNIT}")))
+
+        def build_sched(self, page):
+            cur = sched_saved()  # a corrupt file must not break the whole page
+            self.sc_other = None
+            if cur and cur["uuid"].lower() != self.cur.lower():
+                # the one schedule belongs to another disk: don't show it as this disk's
+                self.sc_other, cur = cur["uuid"], None
+            cands = sorted(x["path"] for x in self.subs.values()
+                           if "/" not in x["path"] and not x["is_snap"] and x["path"] != SCHED_DIR)
+            sel = set(cur["subvols"]) if cur else {p for p in cands if p in ("home", "@home")}
+            was = hasattr(self, "sc_exp") and self.sc_exp.get_expanded()
+            g = Adw.PreferencesGroup()
+            self.sc_exp = sx = Adw.ExpanderRow(
+                title="Scheduled snapshots", subtitle="Daily · on" if cur else "Off")
+            if self.sc_other:
+                sx.set_subtitle(esc(f"Off · a schedule for another disk ({self.sc_other[:8]}) is "
+                                    "installed; saving here replaces it"))
+            sx.set_expanded(bool(was))  # a rescan must not fold it shut under the user
+            g.add(sx)
+            self.sc_on = Adw.SwitchRow(
+                title="Automatic snapshots", active=bool(cur),
+                subtitle=f"A daily read-only snapshot kept in {SCHED_DIR}/. Only snapshots "
+                         "made by this schedule are ever pruned.")
+            self.sc_time, self.sc_hh, self.sc_mm = time_row(
+                *((cur["hour"], cur["minute"]) if cur else (3, 0)))
+            self.sc_keep = Adw.SpinRow.new_with_range(1, 365, 1)
+            self.sc_keep.set_title("Keep the newest")
+            self.sc_keep.set_subtitle("daily snapshots per subvolume")
+            self.sc_keep.set_value(cur["keep"] if cur else 3)
+            self.sc_free = Adw.SpinRow.new_with_range(0, 100000, 1)
+            self.sc_free.set_title("Skip when free space is under")
+            self.sc_free.set_subtitle("In GiB, for the whole disk. Keeps snapshots from filling it up.")
+            self.sc_free.set_value(cur["min_free_gib"] if cur else 20)
+            for w in (self.sc_on, self.sc_time, self.sc_keep, self.sc_free):
+                sx.add_row(w)
+            try:
+                with open(BK_JSON) as f:
+                    bkj = json.load(f)
+                bk_sel = set(bkj["subvols"]) if bkj.get("uuid") == self.cur else set()
+            except (OSError, ValueError, KeyError, AttributeError):
+                bk_sel = set()
+            self.sc_subs = {}
+            for p in cands:
+                r = Adw.SwitchRow(title=esc(p), subtitle="Include in the schedule",
+                                  active=p in sel)
+                if p in bk_sel and p not in sel:
+                    r.set_subtitle("Already handled by Backups (btrbk)")
+                    r.set_sensitive(False)
+                self.sc_subs[p] = r
+                sx.add_row(r)
+            self.sc_next = Adw.ActionRow(title="Next run")
+            self.sc_last = Adw.ActionRow(title="Last run")
+            act = Adw.ActionRow(title="Apply or test",
+                                subtitle="Preview and Run now use the installed schedule")
+            self.sc_btns = []
+            for text, fn, css in (("Preview", self.sched_preview, None),
+                                  ("Run now", self.sched_runnow, None),
+                                  ("Apply", self.sched_apply, "suggested-action")):
+                b = Gtk.Button(label=text, valign=Gtk.Align.CENTER)
+                if css:
+                    b.add_css_class(css)
+                else:
+                    b.set_sensitive(bool(cur))
+                    self.sc_btns.append(b)
+                b.connect("clicked", fn)
+                act.add_suffix(b)
+            mine = sorted((x for x in self.subs.values()
+                           if x["path"].startswith(SCHED_DIR + "/")), key=lambda x: x["path"])
+            exp = Adw.ExpanderRow(title="Managed snapshots", subtitle=f"{len(mine)} found")
+            self.mng_rows = {}
+            for x in mine:
+                fr = ("size unknown" if x.get("failed") else
+                      f"frees {size(x['exclusive'])}" if "exclusive" in x else "measuring…")
+                mrow = Adw.ActionRow(title=esc(x["path"]), subtitle=esc(fr))
+                self.mng_rows[x["id"]] = mrow
+                exp.add_row(mrow)
+            for w in (self.sc_next, self.sc_last, act, exp):
+                sx.add_row(w)
+            page.add(g)
+            self.update_sched()
+
+        # -- btrfsmaintenance --------------------------------------------------
+        def bm_conf(self):
+            if not os.path.exists(BM_CONF):
+                return None
+            return bm_eval() or {}  # {} = the file exists but sh cannot read it
+
+        def bm_timer(self, job):
+            r = subprocess.run(["systemctl", "show", f"btrfs-{job}.timer", "-p", "ActiveState",
+                                "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec"],
+                               capture_output=True, text=True)
+            d = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+            val = lambda k: (d.get(k, "").strip() if d.get(k, "").strip() not in ("", "n/a", "0")
+                             else None)
+            return d.get("ActiveState") == "active", val("NextElapseUSecRealtime"), val("LastTriggerUSec")
+
+        def build_bm(self, page):
+            g = Adw.PreferencesGroup(title="Periodic maintenance (btrfsmaintenance)",
+                description="Scrub, balance and trim timers, configured through the "
+                            "btrfsmaintenance package. Apply rewrites only the changed lines in "
+                            f"{BM_CONF} and lets its own tool regenerate the timers.")
+            self.bm_cur = self.bm_conf()
+            if self.bm_cur is None:
+                g.add(row("btrfsmaintenance is not installed",
+                          f"Install it with: {pkg_hint('btrfsmaintenance')}"))
+                page.add(g)
+                self.bm_w = {}
+                return
+            self.bm_w = {}
+            if not self.bm_cur:
+                g.add(row("Cannot read the config", f"{BM_CONF} has a shell syntax error"))
+                page.add(g)
+                return
+            for job in BM_JOBS:
+                cur = self.bm_cur.get(f"BTRFS_{job.upper()}_PERIOD", "")
+                opts = list(BM_JOBS[job]) + ([cur] if cur and cur not in BM_JOBS[job] else [])
+                combo = Adw.ComboRow(title=f"{job.capitalize()} period", model=Gtk.StringList.new(
+                    [o if o in BM_JOBS[job] else f"{o} (custom)" for o in opts]))
+                if cur in opts:
+                    combo.set_selected(opts.index(cur))
+                ent = Adw.EntryRow(title=f"{job.capitalize()} mount points ('auto' or /a:/b)")
+                ent.set_text(self.bm_cur.get(f"BTRFS_{job.upper()}_MOUNTPOINTS") or "/")
+                st = Adw.ActionRow(title=f"{job.capitalize()} timer")
+                for w in (combo, ent, st):
+                    g.add(w)
+                self.bm_w[job] = (combo, opts, ent, st)
+            act = Adw.ActionRow(title="Apply", subtitle="Shows exactly what will change first.")
+            b = Gtk.Button(label="Apply", valign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.connect("clicked", self.bm_ask)
+            act.add_suffix(b)
+            g.add(act)
+            page.add(g)
+            self.update_bm()
+
+        def update_bm(self):
+            def work():
+                cur = self.bm_conf()
+                return cur, ({j: self.bm_timer(j) for j in BM_JOBS} if cur else {})
+            bg(work, self._show_bm)
+
+        def _show_bm(self, res):
+            if res is None:
+                return
+            cur, timers = res
+            hs = getattr(self, "hs_row", None)
+            if not cur:
+                if hs:
+                    hs.set_subtitle("Cannot read " + BM_CONF if cur == {} else
+                                    "btrfsmaintenance is not installed "
+                                    f"({pkg_hint('btrfsmaintenance')}). Monthly is sensible.")
+                return
+            self.bm_cur = cur
+            for job in BM_JOBS:
+                per = cur.get(f"BTRFS_{job.upper()}_PERIOD") or "?"
+                on, nxt, last = timers.get(job) or (False, None, None)
+                if per == "none":
+                    txt = "Off"
+                elif not on:
+                    txt = f"{per} · timer not active (Apply to regenerate it)"
+                else:
+                    txt = f"{per} · next {nxt or '?'} · last {last or 'never'}"
+                w = (getattr(self, "bm_w", None) or {}).get(job)
+                if w:
+                    w[3].set_subtitle(esc(txt))
+                if job == "scrub" and hs:
+                    hs.set_subtitle(esc(txt + " · change it in Maintenance"))
+
+        def bm_ask(self, *_):
+            ch, lines = {}, []
+            for job, (combo, opts, ent, _st) in self.bm_w.items():
+                kP, kM = f"BTRFS_{job.upper()}_PERIOD", f"BTRFS_{job.upper()}_MOUNTPOINTS"
+                per, mnt = opts[combo.get_selected()], ent.get_text().strip()
+                if per != self.bm_cur.get(kP):
+                    ch.setdefault(job, {})["period"] = per
+                    lines.append(f"{kP}: {self.bm_cur.get(kP)} → {per}")
+                if mnt != self.bm_cur.get(kM):
+                    ch.setdefault(job, {})["mounts"] = mnt
+                    lines.append(f"{kM}: {self.bm_cur.get(kM)} → {mnt}")
+            if not ch:
+                self.notify(Adw.Toast(title="Nothing to change."))
+                return
+            warn = ""
+            if ch.get("trim", {}).get("period") not in (None, "none") and subprocess.run(
+                    ["systemctl", "is-enabled", "fstrim.timer"], capture_output=True).returncode == 0:
+                warn = ("\n\nfstrim.timer is also enabled, so trim would run twice. "
+                        "Usually keep one of them.")
+            self.ask("Apply maintenance settings?",
+                     "\n".join(lines) + f"\n\nAs root this edits {BM_CONF} (a .bak copy is kept "
+                     f"the first time) and runs {BM_REFRESH}, which rewrites the timers." + warn,
+                     "Apply", lambda: self.bm_do(ch))
+
+        def bm_do(self, ch):
+            out = []
+
+            def done(rc, err):
+                warn = "; ".join(out[0].get("warn", [])) if out else ""
+                self.notify(Adw.Toast(title=esc(
+                    ("Applied." + (" Check: " + warn if warn else "")) if not rc
+                    else "Failed: " + err.strip()[-200:])))
+                self.update_bm()
+            run_root(["--bm-apply", json.dumps(ch)], lambda l: out.append(json.loads(l)), done)
+
+        def sched_root(self, args, ok_msg, ok=None):
+            def done(rc, err):
+                self.notify(Adw.Toast(title=esc(
+                    ok_msg if not rc else "Failed: " + err.strip()[-200:])))
+                if not rc and ok:
+                    ok()
+                self.update_sched()
+            run_root(args, lambda l: None, done)
+
+        def sched_apply(self, *_):
+            conf = {"subvols": [p for p, r in self.sc_subs.items() if r.get_active()],
+                    "keep": int(self.sc_keep.get_value()),
+                    "min_free_gib": int(self.sc_free.get_value()),
+                    "hour": self.sc_hh.get_value_as_int(),
+                    "minute": self.sc_mm.get_value_as_int()}
+            other = (f"\n\nThe installed schedule is for another disk "
+                     f"({self.sc_other[:8]}…); this removes that one." if self.sc_other else "")
+            if not self.sc_on.get_active():
+                self.ask("Turn off automatic snapshots?",
+                         "Removes the timer and its settings. Existing snapshots stay." + other,
+                         "Turn off", lambda: self.sched_root(
+                             ["--sched-remove"], "Automatic snapshots are off.",
+                             lambda: self.set_btns(self.sc_btns, False)))
+                return
+            if not conf["subvols"]:
+                self.notify(Adw.Toast(title="Choose at least one subvolume."))
+                return
+            body = (f"Daily at {conf['hour']:02d}:{conf['minute']:02d} for "
+                    f"{', '.join(conf['subvols'])}. Keeps the newest {conf['keep']}; deletes only "
+                    f"auto-… snapshots in {SCHED_DIR}/. Skips a snapshot when free space is "
+                    f"under {conf['min_free_gib']} GiB.\n\nAs root this copies btrfs-space.py to "
+                    f"{INSTALLED}, writes {SCHED_CONF} and two systemd units in "
+                    f"{UNIT_DIR}, then enables the timer."
+                    + (f"\n\nThis replaces the schedule installed for another disk "
+                       f"({self.sc_other[:8]}…). Only one schedule is kept." if self.sc_other else ""))
+            self.ask("Install schedule?", body, "Install", lambda: self.sched_root(
+                ["--sched-install", self.cur, json.dumps(conf)], "Schedule saved.",
+                lambda: self.set_btns(self.sc_btns, True)))
+
+        def sched_events(self, ev):
+            out = []
+            for e in ev:
+                k = e["event"]
+                if k == "skip":
+                    out.append(f"Skipped {e['subvol']}: {size(e['free'])} free, "
+                               f"needs {size(e['need'])}")
+                elif k == "error":
+                    out.append(f"Error on {e['subvol']}: {e['error']}")
+                else:
+                    out.append({"created": "Created", "would_create": "Would create",
+                                "deleted": "Deleted", "would_delete": "Would delete"}[k]
+                               + " " + e["path"])
+            return "\n".join(out) or "Nothing to do."
+
+        def sched_preview(self, *_):
+            ev = []
+
+            def done(rc, err):
+                if rc and not ev:
+                    self.notify(Adw.Toast(title=esc("Failed: " + err.strip()[-200:])))
+                else:
+                    self.ask("Preview (nothing was changed)", self.sched_events(ev))
+            run_root(["--sched-preview"], lambda l: ev.append(json.loads(l)), done)
+
+        def sched_runnow(self, *_):
+            ev = []
+
+            def done(rc, err):
+                if rc and not ev:
+                    self.notify(Adw.Toast(title=esc("Failed: " + err.strip()[-200:])))
+                    return
+                self.ask("Run finished", self.sched_events(ev))
+                self.refresh()
+            run_root(["--sched-run"], lambda l: ev.append(json.loads(l)), done)
+
+        # -- btrbk backups ----------------------------------------------------
+        def btrfs_disks(self):
+            try:
+                out = json.loads(subprocess.run(
+                    ["lsblk", "-J", "-o", "NAME,UUID,FSTYPE,LABEL,SIZE"],
+                    capture_output=True, text=True).stdout)
+            except (OSError, ValueError):
+                return []
+            res = {}
+
+            def walk(devs):
+                for d in devs:
+                    u = d.get("uuid")
+                    if (d.get("fstype") == "btrfs" and u and u != self.cur and u not in res
+                            and (u in self.fs or not os.environ.get("BTRFS_SPACE_ONLY"))):
+                        res[u] = f"{d.get('label') or d['name']} · {d.get('size', '?')} · {d['name']}"
+                    walk(d.get("children") or [])
+            walk(out.get("blockdevices", []))
+            return list(res.items())
+
+        def build_backup(self, page):
+            g = Adw.PreferencesGroup(title="Backups (btrbk)",
+                description="Snapshots and send/receive backups to another btrfs disk, done by "
+                            "btrbk. Don't use this and Scheduled snapshots for the same subvolume.")
+            if not shutil.which("btrbk"):
+                g.add(row("btrbk is not installed", f"Install it with: {pkg_hint('btrbk')}"))
+                page.add(g)
+                return
+            cur = bk_saved()
+            if cur and cur["uuid"].lower() != self.cur.lower():
+                cur = None
+            disks = self.btrfs_disks()
+            if cur and cur["dest_uuid"] and cur["dest_uuid"] not in dict(disks):
+                disks.append((cur["dest_uuid"], f"Saved destination ({cur['dest_uuid'][:8]}…, "
+                                                 "not connected)"))
+            self.bk_uuids = [""] + [u for u, _ in disks]
+            self.bk_dest = Adw.ComboRow(title="Backup destination", model=Gtk.StringList.new(
+                ["None (snapshots only)"] + [t for _, t in disks]),
+                subtitle=("Must be a btrfs disk other than this one" if disks else
+                         "No other btrfs disk found (check with: lsblk -f). "
+                         "Only snapshots on this disk are possible."))
+            if cur and cur["dest_uuid"] in self.bk_uuids:
+                self.bk_dest.set_selected(self.bk_uuids.index(cur["dest_uuid"]))
+            g.add(self.bk_dest)
+            sel = set(cur["subvols"]) if cur else set()
+            self.bk_subs = {}
+            for p in sorted(x["path"] for x in self.subs.values()
+                            if "/" not in x["path"] and not x["is_snap"]
+                            and x["path"] not in (SCHED_DIR, BK_SNAPDIR)):
+                r = Adw.SwitchRow(title=esc(p), subtitle="Include", active=p in sel)
+                self.bk_subs[p] = r
+                g.add(r)
+            self.bk_snap = Adw.SpinRow.new_with_range(1, 365, 1)
+            self.bk_snap.set_title("Keep snapshots on this disk (days)")
+            self.bk_snap.set_value(cur["snap_days"] if cur else 3)
+            self.bk_keep = Adw.SpinRow.new_with_range(1, 3650, 1)
+            self.bk_keep.set_title("Keep backups on the destination (days)")
+            self.bk_keep.set_subtitle("Older ones are deleted when a backup runs")
+            self.bk_keep.set_value(cur["keep_days"] if cur else 14)
+            act = Adw.ActionRow(title="Save or test", subtitle="Preview uses the saved settings "
+                                "and changes nothing")
+            self.bk_btns = []
+            for text, fn, css in (("Preview", self.bk_preview, None),
+                                  ("Run now", self.bk_run, None),
+                                  ("Save", self.bk_save, "suggested-action")):
+                b = Gtk.Button(label=text, valign=Gtk.Align.CENTER)
+                if css:
+                    b.add_css_class(css)
+                else:
+                    b.set_sensitive(bool(cur))
+                    self.bk_btns.append(b)
+                b.connect("clicked", fn)
+                act.add_suffix(b)
+            self.bk_auto = Adw.SwitchRow(title="Run automatically every day",
+                                         active=bool(cur and cur.get("auto")))
+            self.bk_time, self.bk_hh, self.bk_mm = time_row(
+                *((cur["hour"], cur["minute"]) if cur and "hour" in cur else (3, 30)))
+            self.bk_next = Adw.ActionRow(title="Next backup")
+            self.bk_last = Adw.ActionRow(title="Last backup")
+            self.bk_state = Adw.ActionRow(title="Backup: idle", subtitle="Not running.")
+            self.bk_cancel = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, visible=False)
+            self.bk_cancel.connect("clicked", self.bk_stop)
+            self.bk_state.add_suffix(self.bk_cancel)
+            if getattr(self, "bk_hold", None) is not None:
+                self.bk_state.set_title("Backup: running")
+                self.bk_cancel.set_visible(True)
+            for w in (self.bk_snap, self.bk_keep, self.bk_auto, self.bk_time, self.bk_next,
+                      self.bk_last, act, self.bk_state):
+                g.add(w)
+            page.add(g)
+            self.update_sched()
+
+        def bk_save(self, *_):
+            hh, mm = self.bk_hh.get_value_as_int(), self.bk_mm.get_value_as_int()
+            conf = {"subvols": [p for p, r in self.bk_subs.items() if r.get_active()],
+                    "dest_uuid": self.bk_uuids[self.bk_dest.get_selected()],
+                    "dest_dir": "btrfs-space-backups",
+                    "snap_days": int(self.bk_snap.get_value()),
+                    "keep_days": int(self.bk_keep.get_value()),
+                    "auto": self.bk_auto.get_active(), "hour": hh, "minute": mm}
+            if not conf["subvols"]:
+                self.notify(Adw.Toast(title="Choose at least one subvolume."))
+                return
+            where = "the destination disk" if conf["dest_uuid"] else "this disk only (no backups)"
+            self.ask("Save backup settings?",
+                     f"Subvolumes: {', '.join(conf['subvols'])}. Snapshots stay {conf['snap_days']} "
+                     f"days; backups go to {where} and stay {conf['keep_days']} days.\n\nAs root "
+                     f"this creates {BK_SNAPDIR}/ on this disk"
+                     + (f" and {conf['dest_dir']}/ on the destination" if conf["dest_uuid"] else "")
+                     + f", and writes {BK_CONF}."
+                     + (f" It also installs a daily timer at {hh:02d}:{mm:02d} (copies this app to "
+                        f"{INSTALLED}, writes two units in {UNIT_DIR}). Backups run only then."
+                        if conf["auto"] else " Nothing is backed up until you run it."),
+                     "Save", lambda: self.sched_root(
+                         ["--bk-write", self.cur, json.dumps(conf)], "Backup settings saved.",
+                         lambda: self.set_btns(self.bk_btns, True)))
+
+        def bk_run(self, *_):
+            if getattr(self, "bk_hold", None) is not None:
+                return
+            self.ask("Run backup now?",
+                     "This creates snapshots, sends new data to the destination, and deletes btrbk "
+                     "snapshots and backups older than your keep times. Use Preview first if you "
+                     "haven't. Cancel, or closing the app, stops it; run Preview afterwards to "
+                     "see what btrbk reports.", "Run", self.bk_start)
+
+        def bk_start(self):
+            self.bk_hold, lines = Hold(), []
+            self.bk_state.set_title("Backup: running")
+            self.bk_state.set_subtitle("Waiting for the password prompt…")
+            self.bk_cancel.set_visible(True)
+
+            def on_line(l):
+                lines.append(json.loads(l)["line"])
+                self.bk_state.set_subtitle(esc(lines[-1][:150]))
+
+            def done(rc, err):
+                self.bk_hold = None
+                self.bk_cancel.set_visible(False)
+                self.bk_state.set_title("Backup: finished" if not rc else "Backup: stopped or failed")
+                self.bk_state.set_subtitle("Not running.")
+                self.ask("Backup finished" if not rc else "Backup stopped or failed",
+                         "\n".join(lines)[-3500:] or err.strip()[-500:] or "No output.")
+                self.refresh()
+            run_root(["--bk-run"], on_line, done, hold=self.bk_hold)
+
+        def bk_stop(self, *_):
+            if getattr(self, "bk_hold", None) is None:
+                return
+            stop_hold(self.bk_hold)  # EOF tells the helper to stop btrbk; also before it started
+            self.bk_state.set_subtitle("Stopping…")
+
+        def bk_preview(self, *_):
+            lines = []
+
+            def done(rc, err):
+                text = "\n".join(lines)[-3500:] or err.strip()[-500:] or "No output."
+                self.ask("Preview (nothing was changed)" if not rc else "Preview failed", text)
+            run_root(["--bk-preview"], lambda l: lines.append(json.loads(l)["line"]), done)
+
+        def ask_delete(self, x):
+            new = hasattr(Adw, "AlertDialog")
+            note = ("\n\nThis looks managed by snapper or Timeshift. Delete it with that "
+                    "tool so its records stay correct."
+                    if re.search(r"\.snapshots|timeshift", x["path"], re.I) else "")
+            frees = (f"This frees about {size(x['exclusive'])} (data only it holds)."
+                     if "exclusive" in x else "Its size could not be measured." if x.get("failed")
+                     else "Its size is still being measured.")
+            d = (Adw.AlertDialog if new else Adw.MessageDialog)(
+                heading="Delete snapshot?",
+                body=f"{x['path']}\n\n{frees}\nThis cannot be undone.{note}")
+            if not new:
+                d.set_transient_for(self)
+            d.add_response("cancel", "Cancel")
+            d.add_response("delete", "Delete snapshot")
+            d.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_default_response("cancel")
+            d.set_close_response("cancel")
+            d.connect("response", lambda _d, r: r == "delete" and self.do_delete(x))
+            d.present(self) if new else d.present()
+
+        def do_delete(self, x):
+            def done(rc, err):
+                self.notify(Adw.Toast(title=esc(
+                    f"Deleted {x['path']}. Space is reclaimed in the background." if not rc
+                    else "Delete failed: " + err.strip()[-200:])))
+                if not rc:
+                    self.refresh()
+            run_root(["--snap-delete", self.cur, x["path"]], lambda l: None, done)
+
+        def set_unalloc(self, n):
+            if n is None or not hasattr(self, "un_lbl"):
+                return
+            self.un_lbl.set_label(size(n))
+            for c in ("error", "success", "dim-label"):
+                self.un_lbl.remove_css_class(c)
+            self.un_lbl.add_css_class("error" if n < 2 * 1024 ** 3 else "success")
+
+        def on_balance(self, d):
+            if not hasattr(self, "bal_row"):
+                return
+            self.set_unalloc(d.get("usage", {}).get("unalloc"))
+            b = d.get("balance", {"state": "idle"})
+            run = b["state"] != "idle"
+            self.bal_start.set_visible(not run)
+            self.bal_cancel.set_visible(run)
+            self.bal_bar.set_visible(run)
+            self.bal_row.set_title(f"Balance: {b['state']}")
+            if run and b.get("total"):
+                self.bal_bar.set_fraction(min(1.0, b["done"] / b["total"]))
+                self.bal_row.set_subtitle(f"{b['done']} of about {b['total']} chunks")
+            elif not run:
+                self.bal_row.set_subtitle("Not running.")
+            end = d.get("balance_end")
+            if end:
+                msg = ("Balance finished." if not end["rc"]
+                       else "Balance stopped: " + end["err"][-150:])
+                if "No space" in end["err"]:
+                    msg += " Try “empty” first."
+                self.notify(Adw.Toast(title=esc(msg)))
+
+        # -- health -----------------------------------------------------------
+        def build_health(self):
+            page = Adw.PreferencesPage()
+            g = Adw.PreferencesGroup(title="Scrub", description="A scrub reads every block, "
+                "checks it against its checksum and repairs it from a good copy if it can.")
+            self.sc_row = Adw.ActionRow(title="Not monitoring", subtitle=
+                "Press Start monitoring to read scrub status. It may ask for your password.")
+            self.btn_connect = Gtk.Button(label="Start monitoring", valign=Gtk.Align.CENTER)
+            self.btn_connect.add_css_class("suggested-action")
+            self.btn_connect.connect("clicked", self.start_watch)
+            self.btn_start = Gtk.Button(label="Start scrub", valign=Gtk.Align.CENTER,
+                                        sensitive=False, visible=False)
+            self.btn_cancel = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, visible=False)
+            self.btn_start.connect("clicked", lambda *_: self.send("start"))
+            self.btn_cancel.connect("clicked", lambda *_: self.send("cancel"))
+            self.sc_row.add_suffix(self.btn_cancel)
+            self.sc_row.add_suffix(self.btn_start)
+            self.sc_row.add_suffix(self.btn_connect)
+            self.prog_row = Adw.ActionRow(title="Progress", visible=False)
+            self.bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=180)
+            self.prog_row.add_suffix(self.bar)
+            self.err_row = Adw.ActionRow(title="Errors found")
+            self.err_lbl = label("–")
+            self.err_row.add_suffix(self.err_lbl)
+            for r in (self.sc_row, self.prog_row, self.err_row):
+                g.add(r)
+            page.add(g)
+            self.dev_group = Adw.PreferencesGroup(title="Device error counters",
+                description="Counted since the filesystem was created or the counters were "
+                            "last reset. Any non-zero value deserves attention.")
+            self.dev_rows = {}
+            page.add(self.dev_group)
+            self.dev_group.set_visible(False)
+            g = Adw.PreferencesGroup(title="Schedule")
+            self.hs_row = Adw.ActionRow(title="Scheduled scrub", subtitle="Reading…")
+            g.add(self.hs_row)
+            page.add(g)
+            return Gtk.ScrolledWindow(child=page)
+
+        def tab_changed(self, *_):
+            name = self.vs.get_visible_child_name()
+            if name == "health" and hasattr(self, "bm_w"):
+                self.update_bm()
+            if (name in ("health", "maint") and not self.wp and getattr(self, "cur", None)
+                    and session.p is not None and session.p.poll() is None):
+                self.start_watch()  # password is already cached: no extra button press
+
+        def start_watch(self, *_):
+            if self.wp:
+                return
+            uuid = self.cur
+            hold = Hold()
+            self.wp, self.watch_uuid = hold, uuid
+            self.set_connected(True)
+            self.sc_row.set_title("Starting…")
+            self.sc_row.set_subtitle("Reading scrub status…")
+
+            def line(l):
+                try:
+                    d = json.loads(l)
+                except ValueError:
+                    return
+                self.on_health(hold, d)
+            run_root(["--watch", uuid, self.fs[uuid]], line,
+                     lambda rc, err: self.watch_ended(hold, rc, err), hold=hold)
+
+        def stop_watch(self):
+            p, self.wp = self.wp, None
+            stop_hold(p)
+
+        def send(self, cmd):
+            try:
+                self.wp[0].stdin.write(cmd + "\n")
+                self.wp[0].stdin.flush()
+            except Exception:
+                pass
+
+        def watch_ended(self, p, rc, err):
+            if p is not self.wp:
+                return
+            self.wp = None
+            self.btn_start.set_sensitive(False)
+            self.btn_cancel.set_visible(False)
+            self.btn_start.set_visible(False)
+            self.set_connected(False)
+            self.sc_row.set_title("Not monitoring")
+            self.sc_row.set_subtitle("Press Start monitoring to read scrub status. It may ask for your password.")
+            if rc:
+                why = {126: "Password prompt cancelled.", 127: "Not authorised (wrong password?)."}
+                self.notify(Adw.Toast(title=esc(
+                    why.get(rc) or "Health monitor stopped: " + (err.strip()[-150:] or "cancelled"))))
+
+        def on_health(self, p, d):
+            if p is not self.wp:
+                return
+            self.on_balance(d)
+            sc = d["scrub"]
+            if d.get("error") and not sc:
+                self.sc_row.set_title("Could not read scrub status")
+                self.sc_row.set_subtitle(esc(d["error"][-200:]))
+                return
+            status = sc.get("status", "never run")
+            running = status == "running"
+            self.btn_start.set_sensitive(not running)
+            self.btn_start.set_visible(not running)
+            self.btn_cancel.set_visible(running)
+            self.sc_row.set_title(f"Scrub: {status}")
+            self.sc_row.set_subtitle(esc(" · ".join(x for x in (
+                sc.get("scrub_started", ""), "took " + sc["duration"] if "duration" in sc
+                else "") if x) or "Never run on this filesystem."))
+            done = sum(int(sc.get(k, 0)) for k in ("data_bytes_scrubbed", "tree_bytes_scrubbed")
+                       if str(sc.get(k, "")).isdigit())
+            self.prog_row.set_visible(running)
+            if running:
+                self.bar.set_fraction(min(1.0, done / self.used) if self.used else 0)
+                self.prog_row.set_subtitle(f"≈ {size(done)} checked")
+            num = lambda k: int(sc[k]) if str(sc.get(k, "")).isdigit() else 0
+            fixed, unc = num("corrected_errors"), num("uncorrectable_errors")
+            total = sum(num(k) for k in sc if k.endswith("_errors") and k != "corrected_errors")
+            for c in ("error", "success", "dim-label"):
+                self.err_lbl.remove_css_class(c)
+            if not sc.get("status"):
+                self.err_lbl.set_label("–")
+                self.err_lbl.add_css_class("dim-label")
+            elif total or fixed:
+                self.err_lbl.set_label(f"{total} found · {fixed} corrected · {unc} uncorrectable")
+                self.err_lbl.add_css_class("error" if unc or total > fixed else "dim-label")
+            else:
+                self.err_lbl.set_label("None")
+                self.err_lbl.add_css_class("success")
+            for dev, st in d["devices"].items():
+                bad = {k.replace("_errs", ""): v for k, v in st.items() if v}
+                text = ("No errors" if not bad else
+                        " · ".join(f"{k} {v}" for k, v in bad.items()))
+                if dev not in self.dev_rows:
+                    r = Adw.ActionRow(title=esc(dev))
+                    r.add_prefix(Gtk.Image(icon_name="drive-harddisk-symbolic"))
+                    self.dev_group.add(r)
+                    self.dev_group.set_visible(True)
+                    self.dev_rows[dev] = r
+                self.dev_rows[dev].set_subtitle(esc(text))
+                (self.dev_rows[dev].add_css_class if bad else
+                 self.dev_rows[dev].remove_css_class)("error")
+
+        # -- snapshot compare / restore --------------------------------------
+        def open_diff(self, snap, live):
+            lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            lb.add_css_class("boxed-list")
+            entry = Adw.EntryRow(title="Only compare this folder (optional, e.g. Documents)")
+            go = Gtk.Button(label="Compare again", valign=Gtk.Align.CENTER)
+            go.add_css_class("suggested-action")
+            entry.add_suffix(go)
+            g = Adw.PreferencesGroup()
+            g.add(entry)
+            hide_sw = Adw.SwitchRow(title="Hide hidden files and folders",
+                                    subtitle="Skips names starting with a dot, and everything "
+                                             "inside such folders (.cache, .config, …)")
+            g.add(hide_sw)
+            status = Gtk.Label(xalign=0, wrap=True, label="Starting comparison…")
+            status.add_css_class("dim-label")
+            status.set_hexpand(True)
+            spin = Gtk.Spinner()
+            srow = Gtk.Box(spacing=8)
+            srow.append(spin)
+            srow.append(status)
+            info = Adw.PreferencesGroup()
+            info_rows = []
+
+            def fill_info():  # also called when a size arrives while this page is open
+                for r in info_rows:
+                    info.remove(r)
+                me = next((x for x in self.subs.values() if x["path"] == snap), {})
+                rows = []
+                if "exclusive" in me:
+                    note = " · from last scan, updating" if me.get("stale") else ""
+                    rows.append(row(
+                        "Frees if deleted",
+                        f"Taken from {live or 'a deleted subvolume'} · {size(me['total'])} "
+                        f"inside, {size(me['shared'])} shared with others{note}",
+                        size(me["exclusive"]), "heading"))
+                elif me.get("failed"):
+                    rows.append(row("Frees if deleted", "Could not be measured. Scan again to retry."))
+                else:
+                    src = f"Taken from {live or 'a deleted subvolume'}"
+                    rows.append(row("Frees if deleted", src + (
+                        " · measuring…" if self.busy else " · not measured yet, press Scan")))
+                info_rows[:] = rows
+                for r in rows:
+                    info.add(r)
+            fill_info()
+            search = Gtk.SearchEntry(placeholder_text="Filter results", visible=False)
+            search.connect("search-changed", lambda *_: refresh_all())
+            kinds = Gtk.Box(halign=Gtk.Align.START, visible=False)
+            kinds.add_css_class("linked")
+            first = None
+            for k, name in (("all", "All"), ("add", "Added"), ("mod", "Changed"), ("del", "Deleted")):
+                b = Gtk.ToggleButton(label=name, active=(k == "all"))
+                if first is None:
+                    first = b
+                else:
+                    b.set_group(first)
+                b.connect("toggled", lambda b, k=k: b.get_active() and (
+                    st.update(kind=k), refresh_all()))
+                kinds.append(b)
+            fold_title = Gtk.Label(label="Where the changes are", xalign=0)
+            fold_title.add_css_class("heading")
+            fold = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            fold.add_css_class("boxed-list")
+            showall = Gtk.Button(label="Show every file", halign=Gtk.Align.START, visible=False)
+            showall.add_css_class("flat")
+            showall.connect("clicked", lambda *_: (
+                st.update(dir=here(), files="tree", cap=PAGE), refresh_all()))
+
+            def go_back(*_):
+                if st["files"] is not None:       # file list -> back to the folder list
+                    st["files"] = None
+                    search.set_text("")
+                elif st["hist"]:                  # folder list -> the folder above
+                    st["dir"] = st["hist"].pop()
+                refresh_all()
+            back = Gtk.Button(label="‹ Back", halign=Gtk.Align.START, visible=False)
+            back.add_css_class("flat")
+            back.connect("clicked", go_back)
+            more = Gtk.Button(label="Show more", halign=Gtk.Align.CENTER, visible=False)
+            more.add_css_class("pill")
+            more.connect("clicked", lambda *_: (st.update(cap=st["cap"] + PAGE), render()))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12,
+                          margin_bottom=12, margin_start=12, margin_end=12)
+            for w in (info, srow, g, kinds, search, back, fold_title, fold, showall, lb, more):
+                box.append(w)
+            sw = Gtk.ScrolledWindow(vexpand=True)
+            sw.set_child(Adw.Clamp(child=box))
+            tv = Adw.ToolbarView(content=sw)
+            tv.add_top_bar(Adw.HeaderBar(show_start_title_buttons=False,
+                                         show_end_title_buttons=False))
+            def leave(*_):  # page closed: stop the rsync running as root
+                self.info_updaters.pop(id(pg), None)
+                st["tok"] += 1
+                stop_hold(st.get("hold"))
+            pg = Adw.NavigationPage(child=tv, title=snap)
+            pg.connect("hidden", leave)
+            self.info_updaters[id(pg)] = fill_info
+            self.nav.push(pg)
+            st = {"tok": 0, "n": 0, "c": {"add": 0, "mod": 0, "del": 0}, "all": [],
+                  "shown": 0, "done": False, "more": False, "cap": 500,
+                  # folder browsing: "dir" is where we are ("" = top), "hist" the folders we came
+                  # through, "files" is None (folder list), "tree" (every file below dir) or
+                  # "direct" (only files straight inside dir)
+                  "t": new_tally(), "dir": "", "hist": [], "files": None, "kind": "all",
+                  # the same tallies without hidden paths, used while "hide hidden" is on
+                  "hide": False, "nv": 0, "cv": {"add": 0, "mod": 0, "del": 0},
+                  "tv": new_tally()}
+            PAGE, CAP_MEM = 500, 200000
+
+            def cur_n():
+                return st["nv"] if st["hide"] else st["n"]
+
+            def cur_c():
+                return st["cv"] if st["hide"] else st["c"]
+
+            def cur_tally():
+                return st["tv"] if st["hide"] else st["t"]
+
+            def here():  # the folder being shown, past any chain of single-folder levels
+                return tally_descend(cur_tally(), st["dir"], st["kind"])
+
+            def summary():
+                if not st["done"]:
+                    return
+                c = cur_c()
+                if not st["n"]:
+                    status.set_label("No changes: the live subvolume matches this snapshot.")
+                    return
+                if not cur_n():
+                    status.set_label(f"All {st['n']} changes are in hidden files or folders. "
+                                     "Turn off the hide switch to see them.")
+                    return
+                cap = (f" · showing {st['shown']}, press Show more or use the filter"
+                       if st["more"] else "")
+                status.set_label(f"Since this snapshot: {c['add']} added, "
+                                 f"{c['mod']} changed, {c['del']} deleted{cap}")
+
+            def files_mode():
+                return st["files"] is not None or bool(search.get_text())
+
+            def match(c):
+                return (search.get_text().lower() in c["p"].lower()
+                        and st["kind"] in ("all", c["k"])
+                        and not (st["hide"] and is_hidden(c["p"]))
+                        and in_dir(c["p"]))
+
+            def in_dir(p):
+                d = st["dir"]
+                if st["files"] == "direct":
+                    return p.rpartition("/")[0] == d
+                return not d or p.startswith(d + "/")
+
+            def build_folders():
+                while (ch := fold.get_first_child()):
+                    fold.remove(ch)
+                kind, t = st["kind"], cur_tally()
+                cur = here()
+                subs, nfiles = tally_view(t, cur, kind)
+                fold_title.set_label(f"In {cur}" if cur else "Where the changes are")
+                showall.set_label("Show every file in here" if cur else "Show every file")
+
+                def parts(cnt):
+                    return " · ".join(f"{cnt[k]} {w}" for k, w in (
+                        ("add", "added"), ("mod", "changed"), ("del", "deleted"))
+                        if cnt[k] and kind in ("all", k))
+
+                def enter(d, files=None):
+                    if d != cur:  # "files directly here" stays in the same folder
+                        st["hist"].append(cur)
+                    st.update(dir=d, files=files, cap=PAGE)
+                    refresh_all()
+                if nfiles:
+                    r = Adw.ActionRow(title="Files directly in this folder",
+                                      subtitle=parts(t["here"][cur]), activatable=True)
+                    r.add_prefix(Gtk.Image(icon_name="text-x-generic-symbolic"))
+                    r.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                    r.connect("activated", lambda _r: enter(cur, "direct"))
+                    fold.append(r)
+                rows = order_folders([(sum(v for k, v in cnt.items() if kind in ("all", k)),
+                                       name, cnt) for name, cnt in subs])
+                for n, path, cnt in rows[:200]:
+                    # a chain of single folders is shown as one row: a/b/c
+                    shown = tally_descend(t, path, kind)
+                    label = shown[len(cur) + 1:] if cur else shown
+                    r = Adw.ActionRow(title=esc(label), subtitle=parts(cnt), activatable=True)
+                    r.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+                    r.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                    r.connect("activated", lambda _r, path=path: enter(path))
+                    fold.append(r)
+
+            def refresh_all():
+                fm = files_mode()
+                has = cur_n() > 0
+                for w in (fold, fold_title):
+                    w.set_visible(not fm and has)
+                showall.set_visible(not fm and has)
+                back.set_visible(has and (st["files"] is not None
+                                          or (not fm and bool(st["hist"]))))
+                lb.set_visible(fm)
+                if fm:
+                    st["cap"] = max(st["cap"], PAGE)
+                    render()
+                else:
+                    more.set_visible(False)
+                    build_folders()
+                    summary()
+
+            def render():
+                while (ch := lb.get_first_child()):
+                    lb.remove(ch)
+                st["shown"], st["more"] = 0, False
+                for c in order_changes([c for c in st["all"] if match(c)]):  # hidden ones last
+                    if st["shown"] >= st["cap"]:
+                        st["more"] = True
+                        break
+                    lb.append(self.change_row(c, snap, live))
+                    st["shown"] += 1
+                more.set_visible(st["more"])
+                summary()
+
+            def compare(*_):
+                st["tok"] += 1
+                tok = st["tok"]
+                st.update(n=0, c={"add": 0, "mod": 0, "del": 0}, all=[], shown=0, done=False,
+                          more=False, cap=PAGE, t=new_tally(), dir="", hist=[], files=None,
+                          nv=0, cv={"add": 0, "mod": 0, "del": 0}, tv=new_tally())
+                kinds.set_visible(True)
+                more.set_visible(False)
+                while (ch := lb.get_first_child()):
+                    lb.remove(ch)
+                status.set_label("Comparing… (asks for your password the first time)")
+                search.set_visible(True)
+                go.set_sensitive(False)
+                spin.start()
+
+                def line(l):
+                    if tok != st["tok"]:
+                        return
+                    c = json.loads(l)
+                    st["c"][c["k"]] += 1
+                    st["n"] += 1
+                    tally_add(st["t"], c["p"], c["k"])
+                    if not is_hidden(c["p"]):
+                        st["cv"][c["k"]] += 1
+                        st["nv"] += 1
+                        tally_add(st["tv"], c["p"], c["k"])
+                    if cur_n() % 25 == 1:
+                        status.set_label(f"Comparing… {cur_n()} changes so far")
+                    if len(st["all"]) < CAP_MEM:
+                        st["all"].append(c)
+                        # hidden paths wait for the final, ordered render so they never come first
+                        if files_mode() and not is_hidden(c["p"]) and match(c):
+                            if st["shown"] < st["cap"]:
+                                lb.append(self.change_row(c, snap, live))
+                                st["shown"] += 1
+                            else:
+                                st["more"] = True
+                                more.set_visible(True)
+                    if not files_mode() and (cur_n() == 1 or cur_n() % 200 == 0):
+                        refresh_all()
+
+                def done(rc, err):
+                    if tok != st["tok"]:
+                        return
+                    go.set_sensitive(True)
+                    spin.stop()
+                    if rc:
+                        status.set_label(f"Failed: {err.strip()[-300:]}")
+                        return
+                    st["done"] = True
+                    refresh_all()
+                stop_hold(st.get("hold"))
+                st["hold"] = Hold()
+                run_root(["--diff", self.cur, snap, live, entry.get_text().strip() or "."],
+                         line, done, hold=st["hold"])
+            def toggle_hidden(*_):
+                st["hide"] = hide_sw.get_active()
+                st["cap"] = PAGE
+                if st["hide"] and is_hidden(st["dir"]):
+                    while is_hidden(st["dir"]):  # the folder we were inside is now hidden
+                        st["dir"] = st["hist"].pop() if st["hist"] else ""
+                    st["files"] = None
+                refresh_all()
+            hide_sw.connect("notify::active", toggle_hidden)
+            go.connect("clicked", compare)
+            entry.connect("entry-activated", compare)
+            if live is None:
+                entry.set_sensitive(False)
+                go.set_sensitive(False)
+                status.set_label("The subvolume this was taken from no longer exists, so "
+                                 "there is nothing to compare with. You can still delete it "
+                                 "with the bin button in the Snapshots list.")
+            else:
+                compare()  # opening a snapshot means wanting to see what changed
+
+        def change_row(self, c, snap, live):
+            icon, tip = {"add": ("list-add-symbolic", "Added since snapshot"),
+                         "mod": ("document-edit-symbolic", "Changed since snapshot"),
+                         "del": ("user-trash-symbolic", "Deleted since snapshot")}[c["k"]]
+            r = Adw.ActionRow(title=esc(c["p"]), subtitle=tip)
+            if hasattr(r, "set_title_selectable"):
+                r.set_title_selectable(True)
+            r.add_prefix(Gtk.Image(icon_name=icon))
+            if c["k"] != "add" or live:
+                r.add_suffix(self.open_menu(c, snap, live))
+            if c["k"] != "add":
+                b = Gtk.Button(icon_name="document-revert-symbolic", valign=Gtk.Align.CENTER,
+                               tooltip_text="Restore from snapshot")
+                b.add_css_class("flat")
+                b.connect("clicked", lambda *_: self.ask_restore(c, snap, live))
+                r.add_suffix(b)
+            return r
+
+        def open_menu(self, c, snap, live):
+            """Menu to open the old (snapshot) and new (live) file, or the folder holding it."""
+            pop = Gtk.Popover()
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=4,
+                          margin_bottom=4, margin_start=4, margin_end=4)
+            items = []
+            if c["k"] != "add":
+                items += [("Open snapshot version", False, "old"),
+                          ("Show snapshot copy in folder", True, "old")]
+            if c["k"] != "del" and live:
+                items += [("Open current file", False, "new"),
+                          ("Show current file's folder", True, "new")]
+            for label, folder, which in items:
+                b = Gtk.Button(label=label, halign=Gtk.Align.FILL)
+                b.add_css_class("flat")
+                b.get_child().set_halign(Gtk.Align.START)
+                b.connect("clicked", lambda _b, f=folder, w=which: (
+                    pop.popdown(), self.open_version(c, snap, live, w, f)))
+                col.append(b)
+            pop.set_child(col)
+            mb = Gtk.MenuButton(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Open old or new version", popover=pop)
+            mb.add_css_class("flat")
+            return mb
+
+        def launch(self, path, folder):
+            target = os.path.dirname(path) if folder else path
+            try:
+                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(target).get_uri(), None)
+            except GLib.Error as e:
+                self.notify(Adw.Toast(title=esc(f"Could not open it: {e.message}")))
+
+        def open_version(self, c, snap, live, which, folder):
+            if which == "new":
+                p = live_file_path(live, c["p"], self.cur, self.mounts())
+                if not p or not os.path.lexists(p):
+                    self.notify(Adw.Toast(title="Could not open it: the live subvolume is not "
+                                                "mounted where this file would be."))
+                    return
+                self.launch(p, folder)
+                return
+            out = []
+
+            def done(rc, err):
+                if rc or not out:
+                    self.notify(Adw.Toast(title=esc("Could not open it: " + err.strip()[-200:])))
+                    return
+                self.view_dirs.append(out[0]["dir"])  # removed when the window closes
+                self.launch(out[0]["path"], folder)
+            run_root(["--export", self.cur, snap, c["p"], str(os.getuid())],
+                     lambda l: out.append(json.loads(l)), done)
+
+        def mounts(self):
+            try:
+                return json.loads(sh("findmnt", "-lJ", "-t", "btrfs", "-o",
+                                     "TARGET,UUID,FSROOT")).get("filesystems", [])
+            except (subprocess.CalledProcessError, ValueError, OSError):
+                return []
+
+        def ask_restore(self, c, snap, live):
+            new = hasattr(Adw, "AlertDialog")
+            d = (Adw.AlertDialog if new else Adw.MessageDialog)(
+                heading="Restore file?", body=f"{c['p']}\n\nFrom snapshot {snap}.")
+            if not new:
+                d.set_transient_for(self)
+            d.add_response("cancel", "Cancel")
+            mod = c["k"] == "mod"
+            d.add_response("copy", "Restore as copy" if mod else "Restore")
+            if mod:
+                d.add_response("overwrite", "Replace current file")
+                d.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_default_response("copy")
+            d.set_close_response("cancel")
+            d.connect("response", lambda _d, r: r != "cancel" and
+                      self.do_restore(c, snap, live, r))
+            d.present(self) if new else d.present()
+
+        def do_restore(self, c, snap, live, mode):
+            out = []
+
+            def done(rc, err):
+                msg = (f"Restored to {out[0]['dest']}" if not rc and out
+                       else f"Restore failed: {err.strip()[-200:]}")
+                self.notify(Adw.Toast(title=esc(msg)))
+            run_root(["--restore", self.cur, snap, live, c["p"], mode],
+                     lambda l: out.append(json.loads(l)), done)
+
+    class App(Adw.Application):
+        def __init__(self):
+            super().__init__(application_id=APP_ID)
+            self.connect("activate", lambda a: Win(a).present())
+
+    App().run([sys.argv[0]])
