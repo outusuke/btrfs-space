@@ -42,6 +42,7 @@ Run the app with `BTRFS_SPACE_ONLY=/mnt/a,/mnt/b python3 btrfs-space.py`. Look f
 
 - [ ] Press Scan. One password prompt appears, then the overview, chunks and subvolume list fill in.
 - [ ] Rows start as "measuring…" and become "frees X". `@home`, `@data` and `snap-home-1` are listed.
+- [ ] A subvolume with snapshots (`@home` and `snap-home-1`) shows a second line "Together with <other names>: X" on each of those rows once measuring is done; `@data` alone does not.
 - [ ] With quotas off, the Overview shows "Make size measuring fast". Turn on: confirm, wait, the app rescans and sizes appear almost at once; the row is gone. (Undo: `sudo btrfs quota disable <mnt>`.)
 - [ ] Snapshot compare: the open button on a row offers snapshot/current file and folder; "Hide hidden files and folders" drops dot paths; with it off, dot folders/files are listed after the normal ones. The "Where the changes are" list skips single-folder levels (a home snapshot opens inside your user folder, not on one row), and each row drills one folder deeper; "‹ Back" goes up; "Files directly in this folder" and "Show every file in here" list files.
 - [ ] Press Cancel on the loading page while measuring. The app returns to the idle page, with no leftover prompt.

@@ -432,6 +432,47 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(done[2]["err"], "refused")
 
 
+class SnapshotFamily(unittest.TestCase):
+    @staticmethod
+    def sub(path, of, total, excl):
+        return {"path": path, "snapshot_of": of, "total": total, "exclusive": excl,
+                "shared": total - excl}
+
+    def test_family_groups_source_and_snapshots_only(self):
+        home = self.sub("home", None, 257, 1)
+        snap = self.sub("snap/home", "home", 257, 0)
+        root = self.sub("root", None, 49, 1)
+        subs = [home, snap, root]
+        self.assertEqual(M.snapshot_family(subs, snap), [home, snap])
+        self.assertEqual(M.snapshot_family(subs, root), [root])
+
+    def test_family_follows_chains_and_deleted_sources(self):
+        a = self.sub("a", None, 10, 1)
+        b = self.sub("b", "a", 10, 1)
+        c = self.sub("c", "b", 10, 1)
+        orphan = self.sub("o", None, 5, 1)
+        orphan["is_snap"] = True
+        self.assertEqual(M.snapshot_family([a, b, c, orphan], c), [a, b, c])
+        self.assertEqual(M.snapshot_family([a, b, c, orphan], orphan), [orphan])
+
+    def test_family_frees_adds_what_members_only_share(self):
+        home = self.sub("home", None, 257000, 335)
+        snap = self.sub("snap/home", "home", 256800, 144)
+        got = M.family_frees([home, snap])
+        self.assertEqual(got, 335 + 144 + 256665)  # exclusives + biggest shared
+        self.assertLessEqual(got, home["total"] + snap["total"])
+
+    def test_family_frees_unknown_cases(self):
+        a = self.sub("a", None, 10, 1)
+        self.assertIsNone(M.family_frees([a]))
+        b = self.sub("b", "a", 10, 1)
+        del b["exclusive"]
+        self.assertIsNone(M.family_frees([a, b]))
+        b["failed"] = True
+        b["exclusive"] = 0
+        self.assertIsNone(M.family_frees([a, b]))
+
+
 class Source(unittest.TestCase):
     def test_py_is_not_user_interpreter_when_system_python_exists(self):
         if os.access("/usr/bin/python3", os.X_OK):

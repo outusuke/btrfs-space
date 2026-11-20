@@ -142,6 +142,33 @@ def scan(uuid):
         unmount_tmp(tmp)
 
 
+def snapshot_family(subs, s):
+    """`s` plus every subvolume that shares its origin: its source and all snapshots of it."""
+    by_path = {x["path"]: x for x in subs}
+
+    def origin(x):
+        seen = set()
+        while x["snapshot_of"] in by_path and x["path"] not in seen:
+            seen.add(x["path"])
+            x = by_path[x["snapshot_of"]]
+        return x["path"]
+    o = origin(s)
+    return [x for x in subs if origin(x) == o]
+
+
+def family_frees(fam):
+    """About how much deleting the whole family frees, or None if unknown or a family of one.
+
+    Each member's exclusive size misses what the members only share with each other. That
+    is at most the biggest member's shared size, so add it. Data a member also shares with
+    something outside the family makes this an upper estimate.
+    """
+    if len(fam) < 2 or any("exclusive" not in x or x.get("failed") for x in fam):
+        return None
+    return min(sum(x["exclusive"] for x in fam) + max(x["shared"] for x in fam),
+               sum(x["total"] for x in fam))
+
+
 def parse_change(line, sub):
     """rsync --itemize line (snapshot -> live, dry run) -> change dict or None."""
     line = line.rstrip("\n")

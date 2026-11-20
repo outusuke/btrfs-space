@@ -58,8 +58,8 @@ def main():
 
     size = lambda n: GLib.format_size_full(n, GLib.FormatSizeFlags.IEC_UNITS)
     esc = GLib.markup_escape_text
-    SUB_NOTE = ("“Frees” = data only this item holds. Anything shared with "
-                "other snapshots stays until they are gone too. Estimate.")
+    SUB_NOTE = ("“Frees” = what deleting only this item gets back. Data shared with a "
+                "snapshot is freed only when all of them are deleted. Estimate.")
 
     def ui(fn, *a):
         """idle_add callback: run fn once on the GUI thread; never reschedule, never raise."""
@@ -113,14 +113,21 @@ def main():
         r.add_suffix(spins[1])
         return r, spins[0], spins[1]
 
-    def sub_text(s):
+    def sub_text(s, subs=None):
         kind = ("Snapshot of " + (s["snapshot_of"] or "a deleted subvolume")
                 if s["is_snap"] else "Subvolume")
         if s.get("failed"):
             return f"{kind} · could not measure"
         if "exclusive" not in s:
             return f"{kind} · measuring…"
-        return f"{kind} · {size(s['total'])} visible · {size(s['shared'])} shared"
+        text = f"{kind} · {size(s['total'])} visible · {size(s['shared'])} shared"
+        fam = snapshot_family(list(subs.values()), s) if subs else []
+        both = family_frees(fam)
+        if both is not None:
+            names = [x["path"].rsplit("/", 1)[-1] for x in fam if x["path"] != s["path"]]
+            more = f" +{len(names) - 2} more" if len(names) > 2 else ""
+            text += f"\nTogether with {', '.join(names[:2])}{more}: {size(both)}"
+        return text
 
     class Hold(list):
         """Holds the helper Popen; closed=True means cancel it as soon as it exists."""
@@ -544,7 +551,7 @@ def main():
                 self.sub_group.set_description(
                     f"Measured {self.n_done} of {len(self.subs)}. " + SUB_NOTE)
                 r, lbl = self.rows[ev["id"]]
-                r.set_subtitle(esc(sub_text(s)))
+                r.set_subtitle(esc(sub_text(s, self.subs)))
                 frees = "size unknown" if s.get("failed") else f"frees {size(s['exclusive'])}"
                 lbl.set_label(frees)
                 lbl.remove_css_class("dim-label")
@@ -720,7 +727,7 @@ def main():
                 peak = max([s.get("exclusive", 0) for s in subs] + [1])
             self.rows = {}
             for s in subs:
-                r = Adw.ActionRow(title=esc(s["path"]), subtitle=esc(sub_text(s)))
+                r = Adw.ActionRow(title=esc(s["path"]), subtitle=esc(sub_text(s, self.subs)))
                 done = "exclusive" in s or s.get("failed")
                 lbl = label("size unknown" if s.get("failed") else
                             f"frees {size(s['exclusive'])}" if done else "measuring…",
