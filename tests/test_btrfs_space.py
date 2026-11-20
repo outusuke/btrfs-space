@@ -349,10 +349,16 @@ class DesktopEntry(unittest.TestCase):
             t = rd(p)
             self.assertTrue(t.startswith("[Desktop Entry]\n"))
             self.assertIn("Type=Application", t)
-            self.assertIn(os.path.realpath(TARGET).replace("\\", "\\\\"), t)
+            cp = os.path.join(d, "btrfs-space", "btrfs-space.py")
+            self.assertEqual(M.user_copy_path(), cp)
+            self.assertIn(f'Exec="{M.PY}" "{cp}"', t)   # runs the copy, not the original
+            self.assertEqual(rd(cp), rd(TARGET))
+            self.assertTrue(os.access(cp, os.X_OK))
             M.add_desktop_entry()      # again: still fine
             M.remove_desktop_entry()
             self.assertFalse(M.desktop_entry_installed())
+            self.assertFalse(os.path.exists(cp))
+            self.assertTrue(os.path.exists(TARGET))
             M.remove_desktop_entry()   # nothing there: no error
 
     def test_exec_quoting(self):

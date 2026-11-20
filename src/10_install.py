@@ -54,9 +54,18 @@ def install_helper():
 
 
 # ---- applications-menu entry (per user, no root) ----------------------------
+def _data_home():
+    return os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+
+
 def desktop_entry_path():
-    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, "applications", APP_ID + ".desktop")
+    return os.path.join(_data_home(), "applications", APP_ID + ".desktop")
+
+
+def user_copy_path():
+    """Where the menu entry's own copy of the script lives, so the entry keeps working
+    if the file it was started from is moved or deleted."""
+    return os.path.join(_data_home(), "btrfs-space", "btrfs-space.py")
 
 
 def _exec_arg(a):
@@ -65,10 +74,10 @@ def _exec_arg(a):
     return '"' + q.replace("\\", "\\\\") + '"'
 
 
-def desktop_entry_text():
+def desktop_entry_text(script=None):
     return ("[Desktop Entry]\nType=Application\nName=Btrfs Space\n"
             "Comment=See where the space on a Btrfs filesystem went\n"
-            f"Exec={_exec_arg(PY)} {_exec_arg(os.path.realpath(__file__))}\n"
+            f"Exec={_exec_arg(PY)} {_exec_arg(script or user_copy_path())}\n"
             "Icon=drive-harddisk\nTerminal=false\nStartupNotify=true\n"
             "Categories=System;Filesystem;\n")
 
@@ -83,7 +92,14 @@ def _refresh_desktop_db(d):
 
 
 def add_desktop_entry():
-    """Show the app in the user's applications menu. It runs the file it was started from."""
+    """Show the app in the user's applications menu: copy this script to the user's data
+    directory (replacing an older copy) and write a launcher that runs that copy."""
+    me, dest = os.path.realpath(__file__), user_copy_path()
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if me != os.path.realpath(dest):
+        shutil.copyfile(me, dest + ".new")
+        os.chmod(dest + ".new", 0o755)
+        os.replace(dest + ".new", dest)
     p = desktop_entry_path()
     d = os.path.dirname(p)
     os.makedirs(d, exist_ok=True)
@@ -95,9 +111,15 @@ def add_desktop_entry():
 
 
 def remove_desktop_entry():
-    p = desktop_entry_path()
+    """Remove the launcher and our copy of the script. The file you ran it from stays."""
+    p, c = desktop_entry_path(), user_copy_path()
+    for f in (p, c):
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
     try:
-        os.unlink(p)
-    except FileNotFoundError:
-        return
+        os.rmdir(os.path.dirname(c))  # only if empty
+    except OSError:
+        pass
     _refresh_desktop_db(os.path.dirname(p))

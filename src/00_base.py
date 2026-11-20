@@ -9,7 +9,7 @@ Run:  python3 btrfs-space.py
 import json, os, re, shutil, subprocess, sys, tempfile, threading
 
 
-APP_ID = "io.github.example.BtrfsSpace"
+APP_ID = "local.BtrfsSpace"
 
 
 def sh(*cmd):
