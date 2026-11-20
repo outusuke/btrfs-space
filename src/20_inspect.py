@@ -191,17 +191,32 @@ def is_hidden(p):
     return any(part.startswith(".") for part in p.split("/") if part not in ("", ".", ".."))
 
 
-def order_folders(rows):
+def order_folders(rows, sort="default"):
     """rows: [(count, path, counts)]. Normal folders first, biggest first; hidden ones
     (.cache, .config, anything below a dot folder) after them, so the important changes
-    are not buried under cache churn."""
+    are not buried under cache churn. sort="name" orders by name instead of by count."""
+    if sort == "name":
+        return sorted(rows, key=lambda r: (is_hidden(r[1]), r[1].lower()))
     return sorted(rows, key=lambda r: (is_hidden(r[1]), -r[0], r[1]))
 
 
-def order_changes(changes):
-    """Change dicts with normal paths first, hidden paths after; order is kept inside each group."""
-    return ([c for c in changes if not is_hidden(c["p"])]
-            + [c for c in changes if is_hidden(c["p"])])
+SORT_MODES = (("default", "Default order"), ("name", "Name"),
+              ("size", "Size, largest first"), ("kind", "Added, changed, deleted"))
+
+
+def order_changes(changes, sort="default"):
+    """Change dicts, hidden paths always after normal ones. Inside each group:
+    default = as found, name = by path, size = largest first (unknown sizes last),
+    kind = added, then changed, then deleted."""
+    keys = {"name": lambda c: c["p"].lower(),
+            "size": lambda c: (-c["s"] if "s" in c else 1, c["p"].lower()),
+            "kind": lambda c: ({"add": 0, "mod": 1, "del": 2}.get(c["k"], 3), c["p"].lower())}
+    key = keys.get(sort)
+    out = []
+    for hid in (False, True):
+        grp = [c for c in changes if is_hidden(c["p"]) == hid]
+        out += sorted(grp, key=key) if key else grp
+    return out
 
 
 def new_tally():

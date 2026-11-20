@@ -92,6 +92,17 @@ class Parsers(unittest.TestCase):
         self.assertEqual([c["p"] for c in M.order_changes(ch)],
                          ["a.txt", "b/c.txt", ".bashrc", "x/.cache/y"])
 
+    def test_sort_modes(self):
+        ch = [{"k": "del", "p": "b.txt", "s": 5}, {"k": "add", "p": "c.txt", "s": 900},
+              {"k": "mod", "p": "a.txt"}, {"k": "mod", "p": ".z", "s": 99999}]
+        o = lambda m: [c["p"] for c in M.order_changes(ch, m)]
+        self.assertEqual(o("default"), ["b.txt", "c.txt", "a.txt", ".z"])
+        self.assertEqual(o("name"), ["a.txt", "b.txt", "c.txt", ".z"])
+        self.assertEqual(o("size"), ["c.txt", "b.txt", "a.txt", ".z"])  # unknown size last
+        self.assertEqual(o("kind"), ["c.txt", "a.txt", "b.txt", ".z"])  # hidden always last
+        rows = [(9, "zeta", {}), (1, "alpha", {})]
+        self.assertEqual([r[1] for r in M.order_folders(rows, "name")], ["alpha", "zeta"])
+
     def test_diff_tally(self):
         t = M.new_tally()
         for p, k in (("tecno/a/x", "mod"), ("tecno/a/y", "add"), ("tecno/b/c/d/z", "mod"),

@@ -1595,8 +1595,10 @@ def main():
             fill_info()
             search = Gtk.SearchEntry(placeholder_text="Filter results", visible=False)
             search.connect("search-changed", lambda *_: refresh_all())
-            kinds = Gtk.Box(halign=Gtk.Align.START, visible=False)
-            kinds.add_css_class("linked")
+            kinds = Gtk.Box(spacing=12, halign=Gtk.Align.START, visible=False)
+            kinds_btns = Gtk.Box()
+            kinds_btns.add_css_class("linked")
+            kinds.append(kinds_btns)
             first = None
             for k, name in (("all", "All"), ("add", "Added"), ("mod", "Changed"), ("del", "Deleted")):
                 b = Gtk.ToggleButton(label=name, active=(k == "all"))
@@ -1606,7 +1608,13 @@ def main():
                     b.set_group(first)
                 b.connect("toggled", lambda b, k=k: b.get_active() and (
                     st.update(kind=k), refresh_all()))
-                kinds.append(b)
+                kinds_btns.append(b)
+            sort_dd = Gtk.DropDown.new_from_strings([n for _k, n in SORT_MODES])
+            sort_dd.set_tooltip_text("Sort results")
+            sort_dd.set_valign(Gtk.Align.CENTER)
+            sort_dd.connect("notify::selected", lambda dd, _p: (
+                st.update(sort=SORT_MODES[dd.get_selected()][0], cap=PAGE), refresh_all()))
+            kinds.append(sort_dd)
             fold_title = Gtk.Label(label="Where the changes are", xalign=0)
             fold_title.add_css_class("heading")
             fold = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -1653,7 +1661,7 @@ def main():
                   # "direct" (only files straight inside dir)
                   "t": new_tally(), "dir": "", "hist": [], "files": None, "kind": "all",
                   # the same tallies without hidden paths, used while "hide hidden" is on
-                  "hide": False, "nv": 0, "cv": {"add": 0, "mod": 0, "del": 0},
+                  "hide": False, "sort": "default", "nv": 0, "cv": {"add": 0, "mod": 0, "del": 0},
                   "tv": new_tally()}
             PAGE, CAP_MEM = 500, 200000
 
@@ -1727,7 +1735,7 @@ def main():
                     r.connect("activated", lambda _r: enter(cur, "direct"))
                     fold.append(r)
                 rows = order_folders([(sum(v for k, v in cnt.items() if kind in ("all", k)),
-                                       name, cnt) for name, cnt in subs])
+                                       name, cnt) for name, cnt in subs], st["sort"])
                 for n, path, cnt in rows[:200]:
                     # a chain of single folders is shown as one row: a/b/c
                     shown = tally_descend(t, path, kind)
@@ -1759,7 +1767,7 @@ def main():
                 while (ch := lb.get_first_child()):
                     lb.remove(ch)
                 st["shown"], st["more"] = 0, False
-                for c in order_changes([c for c in st["all"] if match(c)]):  # hidden ones last
+                for c in order_changes([c for c in st["all"] if match(c)], st["sort"]):  # hidden ones last
                     if st["shown"] >= st["cap"]:
                         st["more"] = True
                         break
