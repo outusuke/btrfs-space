@@ -379,6 +379,37 @@ class SnapshotArgs(unittest.TestCase):
         self.assertEqual(exits(M.snap_delete, UUID, "a/../b"), "bad path")
 
 
+class SnapBrowse(unittest.TestCase):
+    def test_rejects_before_mounting(self):
+        self.assertEqual(exits(M.snap_browse, UUID, "/"), "bad path")
+        self.assertEqual(exits(M.snap_browse, UUID, "a/../b"), "bad path")
+        self.assertEqual(exits(M.snap_browse, "nope", "a"), "bad uuid")
+
+    def test_mounts_visible_ro_then_unmounts_on_eof(self):
+        calls, runs = [], []
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as base:
+            old = M.BROWSE_DIR
+            M.BROWSE_DIR = base
+            try:
+                with unittest.mock.patch.object(M, "sh", lambda *a: calls.append(a) or ""), \
+                        unittest.mock.patch.object(
+                            M.subprocess, "run",
+                            lambda *a, **k: runs.append(a[0]) or subprocess.CompletedProcess(a, 0)), \
+                        unittest.mock.patch.object(sys, "stdin", io.StringIO("")), \
+                        contextlib.redirect_stdout(out):
+                    M.snap_browse(UUID, "@snaps/home 1")
+                path = json.loads(out.getvalue())["path"]
+                self.assertTrue(path.startswith(base + os.sep))
+                self.assertFalse(os.path.exists(path))
+            finally:
+                M.BROWSE_DIR = old
+        (m,) = calls
+        self.assertEqual(m[:2], ("mount", "-o"))
+        self.assertIn("ro,subvol=/@snaps/home 1,", m[2])
+        self.assertEqual(runs, [["umount", path]])
+
+
 class Subprocess(unittest.TestCase):
     def test_sh_and_shc(self):
         self.assertEqual(M.sh("echo", "hi"), "hi\n")

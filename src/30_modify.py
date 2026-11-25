@@ -131,6 +131,40 @@ def export(uuid, subvol, rel, uid):
     print(json.dumps({"dir": d, "path": dest}))
 
 
+BROWSE_DIR = "/run/btrfs-space"
+
+
+def snap_browse(uuid, subvol):
+    """Mount a snapshot read-only in the real namespace so Files can show it; unmount on stdin EOF."""
+    check_uuid(uuid)
+    subvol = subvol.strip("/")
+    check_rel(subvol)
+    if not subvol:
+        sys.exit("bad path")
+    os.makedirs(BROWSE_DIR, mode=0o755, exist_ok=True)
+    os.chmod(BROWSE_DIR, 0o755)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", subvol)[-40:].strip("_") or "snapshot"
+    mnt = tempfile.mkdtemp(prefix=name + "-", dir=BROWSE_DIR)
+    mounted_ok = False
+    try:
+        os.chmod(mnt, 0o755)
+        sh("mount", "-o", f"ro,subvol=/{subvol},nodev,nosuid,noexec", f"UUID={uuid}", mnt)
+        mounted_ok = True
+        print(json.dumps({"path": mnt}), flush=True)
+        try:
+            sys.stdin.read()
+        except Exception:
+            pass
+    finally:
+        # lazy unmount if a file manager still has it open
+        if mounted_ok and subprocess.run(["umount", mnt]).returncode:
+            subprocess.run(["umount", "-l", mnt])
+        try:
+            os.rmdir(mnt)
+        except OSError:
+            pass
+
+
 def snap_create(uuid, src, dest, mode):
     src, dest = src.strip("/"), dest.strip("/")
     check_rel(src)

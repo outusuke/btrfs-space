@@ -270,6 +270,7 @@ def main():
             self.set_size_request(360, 400)  # required by the narrow-window breakpoint
             self.busy = None
             self.view_dirs = []
+            self.browsed = {}  # snapshot path -> its mount helper
             self.info_updaters = {}  # open snapshot pages: redraw their size rows
             view = Adw.ToolbarView()
             header = Adw.HeaderBar()
@@ -380,6 +381,8 @@ def main():
                          "Quit", self.force_quit)
                 return True
             self.stop_watch()
+            for b in self.browsed.values():
+                stop_hold(b["hold"])
             for d in self.view_dirs:  # temporary copies made by "Open snapshot version"
                 shutil.rmtree(d, ignore_errors=True)
             return False
@@ -699,7 +702,8 @@ def main():
             self.snap_rows = {}
             g = Adw.PreferencesGroup(title="Snapshots",
                 description="Biggest first once measured. Open one to see what changed since "
-                            "it was taken, or use the bin button to delete it.")
+                            "it was taken, use the folder button to browse it directly, "
+                            "or the bin button to delete it.")
             snaps = [x for x in self.subs.values() if x["is_snap"]]
             snaps.sort(key=(lambda x: -x.get("exclusive", 0)) if final else (lambda x: x["path"]))
             for x in snaps:
@@ -709,6 +713,11 @@ def main():
                 r = Adw.ActionRow(title=esc(x["path"]), subtitle=esc(f"of {src}{fr}"),
                                   activatable=True)
                 self.snap_rows[x["id"]] = (r, src)
+                ob = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Open snapshot in Files (no comparison)")
+                ob.add_css_class("flat")
+                ob.connect("clicked", lambda *_, x=x: self.browse_snapshot(x["path"]))
+                r.add_suffix(ob)
                 b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
                                tooltip_text="Delete snapshot")
                 b.add_css_class("flat")
@@ -1663,8 +1672,12 @@ def main():
             sw = Gtk.ScrolledWindow(vexpand=True)
             sw.set_child(Adw.Clamp(child=box))
             tv = Adw.ToolbarView(content=sw)
-            tv.add_top_bar(Adw.HeaderBar(show_start_title_buttons=False,
-                                         show_end_title_buttons=False))
+            hb = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+            ob = Gtk.Button(icon_name="folder-open-symbolic",
+                            tooltip_text="Open snapshot in Files (no need to wait for the comparison)")
+            ob.connect("clicked", lambda *_: self.browse_snapshot(snap))
+            hb.pack_end(ob)
+            tv.add_top_bar(hb)
             def leave(*_):  # page closed: stop the rsync running as root
                 self.info_updaters.pop(id(pg), None)
                 st["tok"] += 1
@@ -1920,6 +1933,33 @@ def main():
                 Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(target).get_uri(), None)
             except GLib.Error as e:
                 self.notify(Adw.Toast(title=esc(f"Could not open it: {e.message}")))
+
+        def browse_snapshot(self, snap):
+            p = live_file_path(snap, "", self.cur, self.mounts())
+            if p and os.path.isdir(p):
+                self.launch(p, False)
+                return
+            held = self.browsed.get(snap)
+            if held and held["path"] and os.path.isdir(held["path"]):
+                self.launch(held["path"], False)
+                return
+            if held and held["path"] is None:  # mount still starting
+                return
+            held = self.browsed[snap] = {"hold": Hold(), "path": None}
+            self.notify(Adw.Toast(title="Mounting the snapshot (asks for your password the first time)…"))
+
+            def line(l):
+                held["path"] = json.loads(l)["path"]
+                self.launch(held["path"], False)
+                self.notify(Adw.Toast(title="Snapshot opened read-only. It stays mounted until "
+                                            "you close Btrfs Space."))
+
+            def done(rc, err):
+                if self.browsed.get(snap) is held:
+                    self.browsed.pop(snap)
+                if rc and held["path"] is None:
+                    self.notify(Adw.Toast(title=esc("Could not open it: " + err.strip()[-200:])))
+            run_root(["--snap-browse", self.cur, snap], line, done, hold=held["hold"])
 
         def open_version(self, c, snap, live, which, folder):
             if which == "new":
