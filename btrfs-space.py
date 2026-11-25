@@ -553,6 +553,12 @@ def change_size(snap_root, live_root, c):
         return None
 
 
+# Normal paths first, then dot paths, so .cache churn does not come before the real changes.
+DIFF_PASSES = (["--exclude=.*"],
+               ["--include=.*", "--include=**/.*/***", "--include=.*/***", "--include=*/",
+                "--exclude=*"])
+
+
 def diff(uuid, snap, live, sub):
     sub = "" if sub == "." else sub.strip("/")
     check_rel(sub)
@@ -561,28 +567,30 @@ def diff(uuid, snap, live, sub):
         sa, sb = os.path.join(a, sub), os.path.join(b, sub)
         if not inside(a, sa) or not inside(b, sb):  # a symlink must not lead out of the mount
             sys.exit("path escapes subvolume")
-        # -8: keep non-ASCII names as they are (pkexec's C locale would turn them into \#303\#251)
-        p = subprocess.Popen([*LOW, "rsync", "-8rlnix", "--delete", sa + "/", sb + "/"],
-                             stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                             errors="surrogateescape")
-        _live.add(p)
-        try:
-            for line in p.stdout:
-                c = parse_change(line, sub)
-                if c:
-                    n = change_size(a, b, c)
-                    if n is not None:
-                        c["s"] = n
-                    print(json.dumps(c), flush=True)
-            rc = p.wait()
-        finally:
-            if p.poll() is None:  # an error above: stop rsync before the mounts go away
-                p.kill()
-                p.wait()
-            p.stdout.close()
-            _live.discard(p)
-        if rc:
-            sys.exit(rc)
+        for filt in DIFF_PASSES:
+            # -8: keep non-ASCII names as they are (pkexec's C locale would turn them into \#303\#251)
+            # SCAN_LOW, not LOW: someone is waiting on this
+            p = subprocess.Popen([*SCAN_LOW, "rsync", "-8rlnix", "--delete", *filt, sa + "/", sb + "/"],
+                                 stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                 errors="surrogateescape")
+            _live.add(p)
+            try:
+                for line in p.stdout:
+                    c = parse_change(line, sub)
+                    if c:
+                        n = change_size(a, b, c)
+                        if n is not None:
+                            c["s"] = n
+                        print(json.dumps(c), flush=True)
+                rc = p.wait()
+            finally:
+                if p.poll() is None:  # an error above: stop rsync before the mounts go away
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+                _live.discard(p)
+            if rc:
+                sys.exit(rc)
 
 
 # ---- health watcher (root helper) -------------------------------------------

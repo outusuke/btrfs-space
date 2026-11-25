@@ -379,6 +379,30 @@ class SnapshotArgs(unittest.TestCase):
         self.assertEqual(exits(M.snap_delete, UUID, "a/../b"), "bad path")
 
 
+@unittest.skipUnless(shutil.which("rsync"), "needs rsync")
+class DiffPasses(unittest.TestCase):
+    def test_normal_paths_then_dot_paths_without_overlap(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = os.path.join(t, "a"), os.path.join(t, "b")
+            for r in (a, b):
+                for d in ("doc", "x/.hid/deep", ".cache"):
+                    os.makedirs(os.path.join(r, d))
+                for f in ("doc/f", "x/n", "x/.hid/deep/h", ".cache/z", "x/.dot"):
+                    wr(os.path.join(r, f), "1")
+            wr(os.path.join(b, "doc/f2"), "new")
+            wr(os.path.join(b, "x/n"), "changed")
+            wr(os.path.join(b, "x/.hid/deep/h"), "changed")
+            wr(os.path.join(b, ".cache/z"), "changed")
+            os.remove(os.path.join(b, "x/.dot"))
+            got = []
+            for filt in M.DIFF_PASSES:
+                out = subprocess.run(["rsync", "-8rlnix", "--delete", *filt, a + "/", b + "/"],
+                                     capture_output=True, text=True).stdout
+                got.append(sorted(c["p"] for c in map(lambda l: M.parse_change(l, ""),
+                                                      out.splitlines()) if c))
+            self.assertEqual(got, [["doc/f2", "x/n"], [".cache/z", "x/.dot", "x/.hid/deep/h"]])
+
+
 class SnapBrowse(unittest.TestCase):
     def test_rejects_before_mounting(self):
         self.assertEqual(exits(M.snap_browse, UUID, "/"), "bad path")
