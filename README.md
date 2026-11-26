@@ -58,3 +58,7 @@ sudo python3 tests/integration.py -v               # throwaway loopback Btrfs
 ```
 
 `tests/MANUAL.md` covers the GUI and systemd parts.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

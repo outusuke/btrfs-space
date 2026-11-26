@@ -4,6 +4,7 @@
 Deps (Debian/Ubuntu): python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 btrfs-progs rsync policykit-1
 Run:  python3 btrfs-space.py
 """
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 
 import json, os, re, shutil, subprocess, sys, tempfile, threading
