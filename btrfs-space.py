@@ -10,6 +10,9 @@ import json, os, re, shutil, subprocess, sys, tempfile, threading
 
 
 APP_ID = "local.BtrfsSpace"
+VERSION = "0.1.0"
+REPO_URL = "https://github.com/outusuke/btrfs-space"
+DEVELOPER = "outusuke"
 
 
 def sh(*cmd):
@@ -1685,12 +1688,16 @@ def main():
             header.pack_start(btn)
             menu = Gio.Menu()
             menu.append("Show in applications menu", "win.menu-entry")
+            menu.append("About Btrfs Space", "win.about")
             header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                            tooltip_text="Menu"))
             act = Gio.SimpleAction.new_stateful(
                 "menu-entry", None, GLib.Variant.new_boolean(desktop_entry_installed()))
             act.connect("change-state", self.on_menu_entry)
             self.add_action(act)
+            about = Gio.SimpleAction.new("about", None)
+            about.connect("activate", lambda *_: self.show_about())
+            self.add_action(about)
             view.add_top_bar(header)
             if hasattr(Adw, "Breakpoint"):  # narrow window: tabs move to a bottom bar
                 vbar = Adw.ViewSwitcherBar(stack=self.vs)
@@ -1756,6 +1763,12 @@ def main():
             self.drop.connect("notify::selected", self.reset_view)
             self.show_idle()
             self.update_bm()
+
+        def show_about(self):
+            Adw.AboutDialog(
+                application_icon="drive-harddisk", application_name="Btrfs Space", version=VERSION,
+                developer_name=DEVELOPER, developers=[DEVELOPER], website=REPO_URL,
+                issue_url=REPO_URL + "/issues", license_type=Gtk.License.GPL_3_0).present(self)
 
         def on_menu_entry(self, act, val):
             want = val.get_boolean()

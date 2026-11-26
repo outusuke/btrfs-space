@@ -10,6 +10,9 @@ import json, os, re, shutil, subprocess, sys, tempfile, threading
 
 
 APP_ID = "local.BtrfsSpace"
+VERSION = "0.1.0"
+REPO_URL = "https://github.com/outusuke/btrfs-space"
+DEVELOPER = "outusuke"
 
 
 def sh(*cmd):
